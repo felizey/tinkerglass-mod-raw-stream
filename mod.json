@@ -5,12 +5,16 @@
     "zv902": "1.0.1600"
   },
   "sdk": "^1.0.0",
-  "id": "template",
-  "name": "Template",
-  "version": "1.0.2",
-  "summary": "Starting point for new mods: a setting, a libc hook, a menu entry and a row on Home.",
-  "description": "A minimal standalone tinkerglass mod showing how to read settings, interpose a libc call inside dji_glasses, register a More-menu callback, and publish live status to the goggles' Home screen and mod page.",
+  "id": "raw_stream_unlocker",
+  "name": "RAW stream unlocker",
+  "version": "0.1.3",
+  "summary": "The drone's native H.264 or H.265 for Goggles Live or MPEG-TS players on TCP 9100.",
+  "description": "Exports the encoded drone feed from the wireless decoder. USB Annex B serves Goggles Live over RNDIS. MPEG-TS serves OBS and FFmpeg. Start and stop on the ground. Switching briefly restarts DJI media. Stopping in wide Real View mode also refreshes the goggles' interface.",
   "authors": [
+    {
+      "name": "OpenG3 contributors",
+      "github": "https://github.com/LeZed97"
+    },
     {
       "name": "tinkerglass",
       "github": "https://github.com/tinkerglass-org"
@@ -23,37 +27,86 @@
     "core.menu": "^1.0.0"
   },
   "capabilities": [
-    "interposes open() in dji_glasses to log UI bitmap opens when enabled",
-    "adds a Template entry to the More menu and a live status row on Home"
+    "copies Annex-B access units from DJI's wireless decoder input",
+    "temporarily relaunches the DJI media service and restores it on stop",
+    "refreshes the goggles' interface when stopping with Real View wide enabled",
+    "serves video over TCP port 9100 without authentication or encryption"
   ],
   "build": {
     "preload": {
       "src": [
-        "template.c"
+        "tap.c"
       ],
-      "cflags": [
-        "-U_FORTIFY_SOURCE"
+      "libs": [
+        "dl"
       ]
+    },
+    "bins": {
+      "raw_stream": {
+        "src": [
+          "launcher.c",
+          "stream.c",
+          "annexb.c",
+          "mpegts.c"
+        ]
+      }
     }
   },
+  "assets": [
+    "LICENSE",
+    "NOTICE",
+    "THIRD-PARTY-NOTICES"
+  ],
+  "menu": [
+    {
+      "label": "RAW stream unlocker",
+      "page_label": "Broadcast",
+      "subtitle": "Restart DJI media on the ground",
+      "run": "raw_stream",
+      "kind": "toggle",
+      "state": "raw_stream_unlocker/stream.pid"
+    }
+  ],
   "config": {
-    "watch_opens": {
+    "output": {
+      "type": "enum",
+      "label": "Output",
+      "default": "USB Annex B",
+      "options": [
+        "USB Annex B",
+        "MPEG-TS"
+      ],
+      "live": true,
+      "help": "USB Annex B serves Goggles Live at 192.168.60.2:9100 over RNDIS. Takes effect at next start."
+    },
+    "listen_ip": {
+      "type": "string",
+      "label": "Listen IPv4",
+      "default": "127.0.0.1",
+      "live": true,
+      "help": "Address for MPEG-TS. A non-loopback address allows anyone who can reach port 9100 to watch. Takes effect at next start.",
+      "when": {
+        "output": "MPEG-TS"
+      }
+    },
+    "hevc_poc": {
       "type": "bool",
-      "label": "Log opens of UI pictures",
+      "label": "DJI HEVC picture order fix",
       "default": false,
-      "help": "Write a debug log line whenever the stock UI opens an extern_bitmap file."
+      "live": true,
+      "help": "Enable if an HEVC player cannot decode after missing pictures. For DJI low-delay HEVC only. Takes effect at next start."
     }
   },
   "home": {
-    "glyph": "settings",
-    "idle": "Not loaded",
-    "hint": "Start it from the web app"
+    "glyph": "cast",
+    "idle": "Off",
+    "hint": "Start on the mod page while on the ground"
   },
   "page": {
     "status": true
   },
   "links": {
-    "source": "https://github.com/tinkerglass-org/tinkerglass-mod-template",
-    "issues": "https://github.com/tinkerglass-org/tinkerglass-mod-template/issues"
+    "source": "https://github.com/felizey/raw-stream-unlocker",
+    "issues": "https://github.com/felizey/raw-stream-unlocker/issues"
   }
 }

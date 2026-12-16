@@ -10,11 +10,11 @@ permissions:
 jobs:
   build:
     if: github.ref_type != 'tag'
-    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@57ef715e70c4164219f8d8586d0cfdfe9a431e14
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@ef18f68ed663575356add4a315b43fc0c0ea1f0b
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
       id-token: write
       attestations: write
-    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@57ef715e70c4164219f8d8586d0cfdfe9a431e14
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@ef18f68ed663575356add4a315b43fc0c0ea1f0b

@@ -1,74 +1,40 @@
-# Template (`template`)
+# RAW stream unlocker
 
-A minimal standalone [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod to use as a starting point for your own mods.
+Мод Tinkerglass для DJI Goggles 3 (ZV902), прошивка **01.00.1600**, сборка DJI **10.00.67.17**. Берёт входной поток беспроводного видеодекодера из OpenG3 и отдаёт его по **TCP 9100** в формате **USB Annex B** или **MPEG-TS**. Кодек активного канала определяется автоматически: H.264 или H.265. Мод передаёт уже закодированные кадры камеры без перекодирования и без OSD. Битрейт задаёт радиолиния и чип камеры. Поток выше 60 Мбит/с проходит, когда камера выдаёт такой битрейт и соединение его выдерживает.
 
-It demonstrates:
-- reading a setting from `config/<id>.conf` (`watch_opens`),
-- interposing a libc function (`open`) safely inside `dji_glasses`,
-- adding a menu entry with a C callback via `core.menu`,
-- publishing live status to the goggles' Home screen and mod page (`home`, `page`, `tg_status_store`).
+## Установка и просмотр
 
-## Starting a new mod
+1. В веб-интерфейсе Tinkerglass 0.5.0 включите **Developer mode → Show and install untrusted mods**. Соберите архив по инструкции ниже, выберите его через **Add Mod from ZIP file** и проверьте план установки.
+2. После установки откройте **More → tinkerglass → Mods → RAW stream unlocker** и включите **Broadcast**. Повторное нажатие выключает вещание. Запускайте и останавливайте вещание на земле: в обоих случаях DJI media перезапускается и изображение кратковременно пропадает. Для захвата нужна запущенная сессия Tinkerglass с SELinux в режиме permissive. Мод сам режим SELinux не меняет.
+3. Для **Goggles Live** оставьте **Output → USB Annex B**. Мод слушает **192.168.60.2:9100** на USB RNDIS, а Goggles Live на ПК подключается к нему в режиме приёма исходного потока. В очках должна быть видна картинка с камеры. Если мод сообщает **Enable USB RNDIS for Annex B**, сначала включите на очках USB-профиль с RNDIS, затем снова включите **Broadcast**.
+4. Для **OBS** выберите **Output → MPEG-TS** и перезапустите вещание. По умолчанию MPEG-TS слушает **127.0.0.1:9100 на очках**. При подключении через ADB используйте `adb forward tcp:9100 tcp:9100`. В OBS добавьте **Media Source**, снимите **Local File**, укажите `tcp://127.0.0.1:9100` и формат `mpegts`. Для прямого подключения задайте в **Listen IPv4** адрес нужного интерфейса очков и используйте этот адрес в плеере. TCP-поток открыт для всех, кому доступен выбранный адрес и порт.
 
-1. Create your own GitHub repository from this template (**Use this template** → **Create a new repository**). Naming it `tinkerglass-mod-<name>` is a convention; the mod ID comes from `mod.json`.
-2. Update [`mod.json`](mod.json) and [`template.c`](template.c):
-   - Set `"id"` (2–32 lowercase characters `[a-z0-9_]`; use `<owner>_<name>` for third-party mods to avoid ID collisions) and update `TG_MOD("<id>")` in `template.c` to match.
-   - Update `"name"`, `"version"` (e.g. `"0.1.0"`), `"summary"`, `"description"`, `"authors"`, `"capabilities"`, `"maturity"` (`"alpha"`, `"beta"`, or `"stable"`), and `"links"`.
-   - Set `"platforms"` to the DJI platform IDs and SemVer firmware ranges your mod supports (without leading zeros, e.g. `"zv902": "1.0.1600"` for `01.00.1600`).
-   - Add `"images"` (relative screenshot paths) or `"web": { "panel": "web/Panel.svelte" }` if your mod ships screenshots or a custom web panel.
-   - Replace or update `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES` for your own project and dependencies.
+Сервер обслуживает до четырёх клиентов. При смене источника или кодека сервер закрывает прежнее соединение, и плеер может подключиться заново. В режиме USB Annex B мод сразу отправляет параметры декодера и кадры. В MPEG-TS мод ждёт точку восстановления до одной секунды. Если источник обновляет картинку постепенно (GDR), появление чистого изображения зависит от следующего обновления и поведения декодера плеера. Настройка **DJI HEVC picture order fix** включает перенумерацию POC из OpenG3 для DJI low-delay HEVC, если у плеера теряются ссылки на соседние кадры. По умолчанию настройка выключена.
 
-## Developing and testing locally
+### Если после остановки вещания изображение в очках смещается
 
-Clone the [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) platform repository (requires Node ≥ 24, pnpm, and Android NDK r25+) and place your mod checkout under `mods-external/`:
+Начиная с 0.1.3, при остановке **Broadcast** в режиме **Real View → wide** мод сначала возвращает штатный медиасервис DJI, затем просит Tinkerglass перезапустить интерфейс. Это создаёт видеоплоскость заново для Real View Wide. Изображение и меню могут ненадолго исчезнуть. Настройка **Real View → wide** сохраняется.
 
-```sh
-git clone https://github.com/tinkerglass-org/tinkerglass
-git clone https://github.com/<owner>/<your-mod-repo> tinkerglass/mods-external/<your_id>
-cd tinkerglass && pnpm install
-```
+Совместная работа проверена на DJI Goggles 3 с архивом **Real-View-wide-compat-0.6.1.zip**. В этой сборке обрезка применяется только к кадрам передних камер. С включённым `wide` Goggles Live принял H.264 1440×1080 при 60 кадрах/с и 63,7 Мбит/с. После выключения Broadcast пользователь подтвердил полный, центрированный кадр на очках.
 
-External checkouts in `mods-external/` are picked up automatically regardless of `maturity`:
+На 0.1.2 обходной путь проверен на Goggles 3 с прошивкой 01.00.1600. При выключенном **Broadcast** откройте **More → tinkerglass → Mods → Real View wide** и установите **Real View → stock**. Эта настройка вернула изображение по центру. При повторном запуске поток пришёл в Goggles Live, а после остановки изображение осталось по центру.
+
+## Сборка
+
+В локальном клоне Tinkerglass 0.5.0 с Node.js и Android NDK r25 или новее:
 
 ```sh
-./tg dev build                     # compile platform + local mods in mods-external/
-./tg dev push <your_id>            # RAM install on the goggles (gone after a reboot)
-./tg logs -f --mod <your_id>       # follow your mod's logs
-./tg web                           # local web app with live rebuilds of mods-external/
+./tg dev pack --dir=/path/to/tinkerglass-mod-raw-stream-unlocker
 ```
 
-To build a standalone marketplace release archive (`out/tinkerglass-mod.zip`) locally:
+Результат находится в `out/tinkerglass-mod.zip`. Архив устанавливается штатным менеджером модов. При обычном запуске Tinkerglass загружает модуль в `dji_glasses`. Захват открывается только после запуска отдельного медиапроцесса из меню. Программа контролирует дочерний процесс и возвращает штатный DJI media при остановке или при обнаруженной ошибке запуска. Системные файлы и настройки кодировщика DJI мод не записывает.
 
-```sh
-./tg dev pack --dir=mods-external/<your_id>
-# if your mod has a web panel:
-./tg dev panel --dir=mods-external/<your_id>
-./tg dev pack --dir=mods-external/<your_id> --panel="$PWD/out/panels/<your_id>"
-```
+## Локальная проверка
 
-## Publishing to the marketplace
+- Пакет собран Android NDK r27 для AArch64/API 28. Офлайн-планировщик Tinkerglass 0.5.0 принял релиз для 01.00.1600 и отклонил его для 01.00.1500. План постоянной установки с локальной сборкой Tinkerglass 0.5.0 USB Fix также прошёл.
+- На Linux два TCP-клиента получали синтетические H.264 и H.265, а FFmpeg декодировал потоки. У первого клиента получилось около 71 Мбит/с по времени передачи на тестовом стенде. Проверены позднее подключение, вытеснение медленного клиента и переключатель коррекции HEVC.
+- Режим Annex B передал по TCP и успешно декодировал по 240 синтетических кадров H.264 и H.265 при скорости около 69 Мбит/с.
+- С имитацией `libwl_codec.so` preload передал все вызовы исходной функции, сохранил её результат и `errno`, скопировал восемь кадров и учёл переполнение очереди.
+- На DJI Goggles 3 с 01.00.1600 Goggles Live подключился к потоку Annex B через USB RNDIS и декодировал H.264 1920×1080 при 60 кадрах/с и 62,9 Мбит/с. H.265 в этой связке проверен на синтетическом потоке.
 
-1. **Add the repository topic:** in your GitHub repository's **About** settings, add the topic `tinkerglass-mod`. The mod proxy and CLI reject repositories without it.
-2. **Keep [`.github/workflows/ci.yml`](.github/workflows/ci.yml):** it runs tinkerglass's reusable `mod-build.yaml` on pushes/PRs and `mod-release.yml` on `v*` tags (pinned to a `tinkerglass-org/tinkerglass` commit SHA).
-3. **Tag a release:** set `"version"` in `mod.json` to a plain SemVer version (no prerelease suffix), commit, and push a matching `v<version>` tag:
-
-   ```sh
-   git tag v0.1.0
-   git push origin main v0.1.0
-   ```
-
-   CI validates `mod.json`, builds `tinkerglass-mod.zip` (including any `web.panel`), attaches a GitHub Actions build-provenance attestation, publishes the GitHub release, and announces it to `https://api.tinkerglass.org`.
-
-### Trust and visibility
-
-By default, the tinkerglass web app and CLI only list and install mods built in `tinkerglass-org` or attested by tinkerglass maintainers.
-
-- Anyone can test or install third-party mods immediately by enabling **Developer mode → Show and install untrusted mods** in the web app (or passing `--allow-untrusted` to `./tg mod`).
-- Maintainers can vouch for a third-party release with `./tg mod attest <repository-url>`, which makes that release trusted in the default catalog.
-- Mods can also be added to the [`tinkerglass-org`](https://github.com/tinkerglass-org) GitHub organization on request so their releases are trusted by default.
-
-## Further reading
-
-- [Writing a mod (`docs/mods.md`)](https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/mods.md) — `mod.json` schema, rules for code inside `dji_glasses`, web panels, contracts, and the hub
-- [Home and status files (`docs/mods.md#home`)](https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/mods.md#home) — cards, pills, footer, and logs
-- [Local mod development (`docs/dev.md#local-mod-checkouts`)](https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/dev.md#local-mod-checkouts) — toolchain setup, live web panels, and testing
+[OpenG3](https://github.com/LeZed97/OpenG3/tree/d2660cdddc95fb0a9857e6e72572a0cba6fa1bc2) · [Шаблон Tinkerglass](https://github.com/tinkerglass-org/tinkerglass-mod-template) · [Проверенная ревизия Tinkerglass](https://github.com/tinkerglass-org/tinkerglass/tree/ef18f68ed663575356add4a315b43fc0c0ea1f0b)
