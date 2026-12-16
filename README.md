@@ -1,40 +1,40 @@
 # RAW stream unlocker
 
-Мод Tinkerglass для DJI Goggles 3 (ZV902), прошивка **01.00.1600**, сборка DJI **10.00.67.17**. Берёт входной поток беспроводного видеодекодера из OpenG3 и отдаёт его по **TCP 9100** в формате **USB Annex B** или **MPEG-TS**. Кодек активного канала определяется автоматически: H.264 или H.265. Мод передаёт уже закодированные кадры камеры без перекодирования и без OSD. Битрейт задаёт радиолиния и чип камеры. Поток выше 60 Мбит/с проходит, когда камера выдаёт такой битрейт и соединение его выдерживает.
+RAW stream unlocker is a Tinkerglass mod for DJI Goggles 3 (ZV902) running firmware **01.00.1600**, DJI build **10.00.67.17**. It uses the OpenG3 capture path to take the input to the goggles' wireless video decoder and serve it on **TCP port 9100** as **USB Annex B** or **MPEG-TS**. It detects H.264 or H.265 automatically and sends the encoded camera feed without re-encoding or adding the OSD. The camera and radio link determine the bitrate. Throughput above 60 Mbit/s is possible when the source and connection sustain it.
 
-## Установка и просмотр
+## Install and watch
 
-1. В веб-интерфейсе Tinkerglass 0.5.0 включите **Developer mode → Show and install untrusted mods**. Соберите архив по инструкции ниже, выберите его через **Add Mod from ZIP file** и проверьте план установки.
-2. После установки откройте **More → tinkerglass → Mods → RAW stream unlocker** и включите **Broadcast**. Повторное нажатие выключает вещание. Запускайте и останавливайте вещание на земле: в обоих случаях DJI media перезапускается и изображение кратковременно пропадает. Для захвата нужна запущенная сессия Tinkerglass с SELinux в режиме permissive. Мод сам режим SELinux не меняет.
-3. Для **Goggles Live** оставьте **Output → USB Annex B**. Мод слушает **192.168.60.2:9100** на USB RNDIS, а Goggles Live на ПК подключается к нему в режиме приёма исходного потока. В очках должна быть видна картинка с камеры. Если мод сообщает **Enable USB RNDIS for Annex B**, сначала включите на очках USB-профиль с RNDIS, затем снова включите **Broadcast**.
-4. Для **OBS** выберите **Output → MPEG-TS** и перезапустите вещание. По умолчанию MPEG-TS слушает **127.0.0.1:9100 на очках**. При подключении через ADB используйте `adb forward tcp:9100 tcp:9100`. В OBS добавьте **Media Source**, снимите **Local File**, укажите `tcp://127.0.0.1:9100` и формат `mpegts`. Для прямого подключения задайте в **Listen IPv4** адрес нужного интерфейса очков и используйте этот адрес в плеере. TCP-поток открыт для всех, кому доступен выбранный адрес и порт.
+1. Download [`tinkerglass-mod.zip` from Releases](https://github.com/felizey/raw-stream-unlocker/releases/latest). In the Tinkerglass 0.5.0 web app, turn on **Developer mode → Show and install untrusted mods**. Select **Add Mod from ZIP file**, choose the archive, and review the installation plan.
+2. On the goggles, open **More → tinkerglass → Mods → RAW stream unlocker** and turn on **Broadcast**. Use the same switch to stop it. Start and stop the stream on the ground, since both operations briefly restart DJI's media service and interrupt the image. Capture requires a running Tinkerglass session with SELinux already in permissive mode. The mod leaves the SELinux setting alone.
+3. For **Goggles Live**, select **Output → USB Annex B**. The mod listens on **192.168.60.2:9100** over USB RNDIS. In Goggles Live, select the native stream source. The goggles need to be showing the drone camera feed. If the mod reports **Enable USB RNDIS for Annex B**, switch the goggles to a USB profile that includes RNDIS and turn on **Broadcast** again.
+4. For **OBS**, select **Output → MPEG-TS** and restart Broadcast. MPEG-TS listens on **127.0.0.1:9100 on the goggles** by default. For USB ADB access, run `adb forward tcp:9100 tcp:9100`. In OBS, add a **Media Source**, clear **Local File**, enter `tcp://127.0.0.1:9100`, and set the input format to `mpegts`. For a direct network connection, set **Listen IPv4** to the goggles' address on the intended interface and use that address in the player. Anyone who can reach the selected address and port can read the TCP stream.
 
-Сервер обслуживает до четырёх клиентов. При смене источника или кодека сервер закрывает прежнее соединение, и плеер может подключиться заново. В режиме USB Annex B мод сразу отправляет параметры декодера и кадры. В MPEG-TS мод ждёт точку восстановления до одной секунды. Если источник обновляет картинку постепенно (GDR), появление чистого изображения зависит от следующего обновления и поведения декодера плеера. Настройка **DJI HEVC picture order fix** включает перенумерацию POC из OpenG3 для DJI low-delay HEVC, если у плеера теряются ссылки на соседние кадры. По умолчанию настройка выключена.
+The server supports up to four clients. If the source or codec changes, the server closes the existing connection so the player can reconnect. USB Annex B sends decoder parameters and frames as soon as they are available. MPEG-TS waits up to one second for a recovery point. With gradual decoder refresh (GDR), the time to a clean picture depends on the next refresh and on the player's decoder. **DJI HEVC picture order fix** enables OpenG3's POC renumbering for DJI low-delay HEVC when a player loses references between frames. It is off by default.
 
-### Если после остановки вещания изображение в очках смещается
+### Real View Wide
 
-Начиная с 0.1.3, при остановке **Broadcast** в режиме **Real View → wide** мод сначала возвращает штатный медиасервис DJI, затем просит Tinkerglass перезапустить интерфейс. Это создаёт видеоплоскость заново для Real View Wide. Изображение и меню могут ненадолго исчезнуть. Настройка **Real View → wide** сохраняется.
+Starting in 0.1.3, stopping **Broadcast** in **Real View → wide** restores DJI's media service and then asks Tinkerglass to reload the goggles' UI. This recreates the video plane for Real View Wide. The image and menus may disappear briefly. The selected Real View mode is preserved.
 
-Совместная работа проверена на DJI Goggles 3 с архивом **Real-View-wide-compat-0.6.1.zip**. В этой сборке обрезка применяется только к кадрам передних камер. С включённым `wide` Goggles Live принял H.264 1440×1080 при 60 кадрах/с и 63,7 Мбит/с. После выключения Broadcast пользователь подтвердил полный, центрированный кадр на очках.
+The combination was tested on DJI Goggles 3 with a separate compatibility build of Real View Wide 0.6.1, which limits cropping to frames from the front cameras. With `wide` active, Goggles Live received H.264 at 1440×1080, 60 fps, and 63.7 Mbit/s. The drone image remained full and centered after Broadcast stopped.
 
-На 0.1.2 обходной путь проверен на Goggles 3 с прошивкой 01.00.1600. При выключенном **Broadcast** откройте **More → tinkerglass → Mods → Real View wide** и установите **Real View → stock**. Эта настройка вернула изображение по центру. При повторном запуске поток пришёл в Goggles Live, а после остановки изображение осталось по центру.
+If the drone image shifts after stopping the broadcast, turn off **Broadcast** and set **More → tinkerglass → Mods → Real View wide → Real View → stock**. On firmware 01.00.1600 with RAW stream unlocker 0.1.2, this restored the centered image. The next broadcast reached Goggles Live, and the image stayed centered after stopping it.
 
-## Сборка
+## Build
 
-В локальном клоне Tinkerglass 0.5.0 с Node.js и Android NDK r25 или новее:
+In a local checkout of Tinkerglass 0.5.0 with Node.js 24 or newer and Android NDK r25 or newer:
 
 ```sh
-./tg dev pack --dir=/path/to/tinkerglass-mod-raw-stream-unlocker
+./tg dev pack --dir=/path/to/raw-stream-unlocker
 ```
 
-Результат находится в `out/tinkerglass-mod.zip`. Архив устанавливается штатным менеджером модов. При обычном запуске Tinkerglass загружает модуль в `dji_glasses`. Захват открывается только после запуска отдельного медиапроцесса из меню. Программа контролирует дочерний процесс и возвращает штатный DJI media при остановке или при обнаруженной ошибке запуска. Системные файлы и настройки кодировщика DJI мод не записывает.
+The build writes `out/tinkerglass-mod.zip`. Install it through the Tinkerglass mod manager. Tinkerglass normally loads the module into `dji_glasses`. Capture starts only after the mod launches a separate media process from its menu. The launcher supervises its child process and restores DJI's media service when stopped or when it detects a startup failure. The mod leaves DJI's system files and encoder settings alone.
 
-## Локальная проверка
+## Verification
 
-- Пакет собран Android NDK r27 для AArch64/API 28. Офлайн-планировщик Tinkerglass 0.5.0 принял релиз для 01.00.1600 и отклонил его для 01.00.1500. План постоянной установки с локальной сборкой Tinkerglass 0.5.0 USB Fix также прошёл.
-- На Linux два TCP-клиента получали синтетические H.264 и H.265, а FFmpeg декодировал потоки. У первого клиента получилось около 71 Мбит/с по времени передачи на тестовом стенде. Проверены позднее подключение, вытеснение медленного клиента и переключатель коррекции HEVC.
-- Режим Annex B передал по TCP и успешно декодировал по 240 синтетических кадров H.264 и H.265 при скорости около 69 Мбит/с.
-- С имитацией `libwl_codec.so` preload передал все вызовы исходной функции, сохранил её результат и `errno`, скопировал восемь кадров и учёл переполнение очереди.
-- На DJI Goggles 3 с 01.00.1600 Goggles Live подключился к потоку Annex B через USB RNDIS и декодировал H.264 1920×1080 при 60 кадрах/с и 62,9 Мбит/с. H.265 в этой связке проверен на синтетическом потоке.
+- The mod was built with Android NDK r27 for AArch64/API 28. The offline Tinkerglass 0.5.0 planner accepted firmware 01.00.1600 and rejected 01.00.1500. The planner also accepted a persistent install with a local Tinkerglass 0.5.0 USB Fix build.
+- On Linux, two TCP clients received synthetic H.264 and H.265 streams that FFmpeg decoded. The first client received about 71 Mbit/s in the test. The test covered late connections, disconnecting a slow client, and the HEVC picture-order option.
+- Annex B delivered 240 synthetic frames each of H.264 and H.265 over TCP and decoded both at about 69 Mbit/s.
+- With a mock `libwl_codec.so`, the preload forwarded each call to the original function, preserved its result and `errno`, copied eight frames and counted the overflow.
+- On DJI Goggles 3 running 01.00.1600, Goggles Live decoded the H.264 Annex B feed over USB RNDIS at 1920×1080, 60 fps and 62.9 Mbit/s. H.265 was tested with synthetic video.
 
-[OpenG3](https://github.com/LeZed97/OpenG3/tree/d2660cdddc95fb0a9857e6e72572a0cba6fa1bc2) · [Шаблон Tinkerglass](https://github.com/tinkerglass-org/tinkerglass-mod-template) · [Проверенная ревизия Tinkerglass](https://github.com/tinkerglass-org/tinkerglass/tree/ef18f68ed663575356add4a315b43fc0c0ea1f0b)
+[OpenG3](https://github.com/LeZed97/OpenG3/tree/d2660cdddc95fb0a9857e6e72572a0cba6fa1bc2) · [Tinkerglass mod template](https://github.com/tinkerglass-org/tinkerglass-mod-template) · [Tested Tinkerglass revision](https://github.com/tinkerglass-org/tinkerglass/tree/ef18f68ed663575356add4a315b43fc0c0ea1f0b)
