@@ -1,4 +1,5 @@
 {
+  "$comment": "Device paths and the DJI build used for media takeover, the setting used for display refresh, and the default USB Annex B endpoint.",
   "raw_stream": {
     "media": "/system/bin/dji_media_server",
     "runcon": "/system/bin/runcon",

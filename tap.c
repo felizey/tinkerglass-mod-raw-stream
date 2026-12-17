@@ -55,9 +55,11 @@ static void find_ring(void) {
     char *end;
     long fd = strtol(value, &end, 10);
     struct stat st;
-    if (end == value || *end || fd <= STDERR_FILENO || fd > INT_MAX ||
-        fstat((int)fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != sizeof(*ring))
+    if (end == value || *end || fd <= STDERR_FILENO || fd > INT_MAX) return;
+    if (fstat((int)fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != sizeof(*ring)) {
+        close((int)fd);
         return;
+    }
     struct raw_ring *mapped = mmap(NULL, sizeof(*ring), PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
     close((int)fd);
     if (mapped == MAP_FAILED) return;
@@ -66,6 +68,20 @@ static void find_ring(void) {
         return;
     }
     ring = mapped;
+}
+
+/* Keep slots for the lifetime of the media process so concurrent producers
+ * always use the same counter. The overflow counter affects only untracked sources. */
+static _Atomic unsigned *drop_counter(uintptr_t decoder) {
+    for (unsigned i = 0; i < RAW_DROP_SLOTS; i++) {
+        struct raw_drops *slot = &ring->drops[i];
+        uintptr_t owner = atomic_load_explicit(&slot->decoder, memory_order_relaxed);
+        if (owner == decoder || (!owner &&
+            (atomic_compare_exchange_strong_explicit(&slot->decoder, &owner, decoder,
+                                                     memory_order_relaxed, memory_order_relaxed) ||
+             owner == decoder))) return &slot->count;
+    }
+    return &ring->untracked_drops;
 }
 
 /* A contended or full queue drops the access unit. The DJI thread never
@@ -80,8 +96,9 @@ static void capture(void *obj, const void *data, unsigned len) {
         atomic_flag_clear_explicit(&producer, memory_order_release);
     }
     if (!ring || !obj || !data || !len) return;
+    _Atomic unsigned *dropped = drop_counter((uintptr_t)obj);
     if (len > RAW_MAX_AU || atomic_flag_test_and_set_explicit(&producer, memory_order_acquire)) {
-        atomic_fetch_add_explicit(&ring->dropped, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(dropped, 1, memory_order_relaxed);
         return;
     }
     unsigned write_at = atomic_load_explicit(&ring->write_at, memory_order_relaxed);
@@ -91,10 +108,11 @@ static void capture(void *obj, const void *data, unsigned len) {
         frame->time_us = raw_time_us();
         frame->decoder = (uintptr_t)obj;
         frame->len = len;
+        frame->dropped = atomic_load_explicit(dropped, memory_order_relaxed);
         memcpy(frame->data, data, len);
         atomic_store_explicit(&ring->write_at, write_at + 1, memory_order_release);
     } else {
-        atomic_fetch_add_explicit(&ring->dropped, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(dropped, 1, memory_order_relaxed);
     }
     atomic_flag_clear_explicit(&producer, memory_order_release);
 }

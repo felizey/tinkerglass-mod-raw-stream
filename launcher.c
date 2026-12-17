@@ -18,7 +18,7 @@
 #define ENV_BYTES 16384
 #define ENV_ITEMS 128
 #define START_MS 5000
-#define RESTORE_MS 2100
+#define RESTORE_MS START_MS
 #define TERM_MS 450
 
 struct stock {
@@ -228,7 +228,11 @@ static int make_ring(struct raw_ring **ring) {
     (*ring)->magic = RAW_RING_MAGIC;
     atomic_init(&(*ring)->read_at, 0);
     atomic_init(&(*ring)->write_at, 0);
-    atomic_init(&(*ring)->dropped, 0);
+    for (unsigned i = 0; i < RAW_DROP_SLOTS; i++) {
+        atomic_init(&(*ring)->drops[i].decoder, 0);
+        atomic_init(&(*ring)->drops[i].count, 0);
+    }
+    atomic_init(&(*ring)->untracked_drops, 0);
     return fd;
 }
 
@@ -248,32 +252,42 @@ static pid_t start_media(struct stock *stock, const char *library, int fd) {
     _exit(127);
 }
 
+static void sleep_ms(unsigned ms) {
+    struct timespec delay = {.tv_nsec = (long)ms * 1000000};
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+}
+
 /* Clear our child before asking Android init to bring back the stock service. */
 static void stop_media(pid_t child) {
     if (child <= 0 || waitpid(child, NULL, WNOHANG) != 0) return;
     kill(child, SIGTERM);
-    for (unsigned elapsed = 0; elapsed < TERM_MS; elapsed += 25) {
+    uint64_t deadline = raw_time_us() + TERM_MS * 1000;
+    while (raw_time_us() < deadline) {
         if (waitpid(child, NULL, WNOHANG) != 0) return;
-        usleep(25000);
+        sleep_ms(25);
     }
     kill(child, SIGKILL);
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
 }
 
-static bool restore_stock(void) {
+static int restore_stock(void) {
+    uint64_t now = raw_time_us(), retry_at = now, stable_since = now;
+    uint64_t deadline = now + RESTORE_MS * 1000;
     int last = 0;
-    unsigned stable = 0;
     bool requested = false;
-    for (unsigned elapsed = 0; elapsed < RESTORE_MS; elapsed += 50) {
-        if (!requested && elapsed % 500 == 0)
+    do {
+        if (!requested && now >= retry_at) {
             requested = __system_property_set(TG_RAW_STREAM_MEDIA_PROP, "1") == 0;
+            retry_at = now + 500000;
+        }
         int pid = requested ? media_pid() : 0;
-        stable = pid > 0 && pid == last ? stable + 50 : 0;
+        if (pid != last) stable_since = raw_time_us();
         last = pid;
-        if (stable >= 250) return true;
-        usleep(50000);
-    }
-    return false;
+        if (pid > 0 && raw_time_us() - stable_since >= 250000) return pid;
+        sleep_ms(50);
+        now = raw_time_us();
+    } while (now < deadline);
+    return 0;
 }
 
 int main(void) {
@@ -297,6 +311,7 @@ int main(void) {
     int ring_fd = -1;
     pid_t child = -1;
     bool restore = false;
+    bool restore_pending = false;
     bool media_restarted = false;
     const char *error = NULL;
     char ip[16], self[160], endpoint[40];
@@ -305,12 +320,21 @@ int main(void) {
     snprintf(endpoint, sizeof endpoint, "%s:%d / %s", ip, TG_RAW_STREAM_PORT,
              format == STREAM_ANNEXB ? "USB Annex B" : "MPEG-TS");
 
-    int stock_pid = media_pid();
+    int stock_pid = 0;
     if (!firmware_ok()) error = "Requires Goggles 3 firmware 01.00.1600";
     else if (geteuid() || !permissive()) error = "Requires a permissive Tinkerglass session";
-    else if (!library_path(library)) error = "Missing media tap";
-    else if (stock_pid <= 0 || !read_stock(stock_pid, &stock)) error = "Stock media service unavailable";
-    else if (!(stream = stream_open(ip, fix_hevc, format))) {
+    else {
+        stock_pid = media_pid();
+        if (!stock_pid) {
+            show("blue", "Starting", "Restoring DJI media", true);
+            stock_pid = restore_stock();
+        }
+        if (stock_pid <= 0 || !read_stock(stock_pid, &stock)) error = "Stock media service unavailable";
+        else if (!library_path(library)) error = "Missing media tap";
+    }
+    if (error || stopping) goto cleanup;
+
+    if (!(stream = stream_open(ip, fix_hevc, format))) {
         if (format == STREAM_ANNEXB && errno == EADDRNOTAVAIL)
             error = "Enable USB RNDIS for Annex B";
         else error = "Check stream address and TCP port 9100";
@@ -380,7 +404,8 @@ int main(void) {
 cleanup:
     stream_close(stream);
     stop_media(child);
-    if (restore && !restore_stock()) error = "Stock media did not return. Reboot the goggles.";
+    restore_pending = restore && !restore_stock();
+    if (restore_pending) error = "Stock media did not return in time. Retry Broadcast on the ground.";
     if (ring_fd >= 0) {
         munmap(ring, sizeof(*ring));
         close(ring_fd);
@@ -389,7 +414,8 @@ cleanup:
     if (!error && media_restarted &&
         refresh_wide_display(TG_PATH_CONFIG "/" TG_RAW_STREAM_REAL_VIEW_CONFIG, getenv("TG_RUN_ROOT")) < 0)
         error = "Cannot refresh Real View. Restart the goggles.";
-    if (error) show("red", "Broadcast unavailable", error, false);
+    if (restore_pending) show("amber", "Waiting for DJI media", error, false);
+    else if (error) show("red", "Broadcast unavailable", error, false);
     else unlink(status_path);
     close(lock);
     return error ? 1 : 0;

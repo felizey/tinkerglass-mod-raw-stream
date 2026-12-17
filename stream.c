@@ -24,6 +24,7 @@
 struct source {
     uintptr_t decoder;
     uint64_t seen;
+    unsigned dropped;
     struct video video;
 };
 
@@ -38,7 +39,6 @@ struct client {
 struct stream {
     int listener;
     int active;
-    unsigned dropped;
     bool fix_hevc;
     enum stream_format format;
     uint64_t last_picture;
@@ -215,6 +215,10 @@ static void received(struct stream *s, const struct raw_frame *f, uint64_t now) 
     unsigned slot = source_slot(s, f->decoder);
     struct source *src = &s->sources[slot];
     src->seen = f->time_us;
+    /* A queued picture carries the loss count from its own capture, so a
+     * reconnect happens at the gap even when earlier pictures are still queued. */
+    if (s->active == (int)slot && src->dropped != f->dropped) reset_clients(s);
+    src->dropped = f->dropped;
     enum codec prior = src->video.codec;
     struct picture pic = video_scan(&src->video, f->data, f->len);
     if (s->active == (int)slot && (src->video.codec != prior || pic.changed)) {
@@ -267,11 +271,6 @@ enum codec stream_step(struct stream *s, struct raw_ring *ring) {
     }
     unsigned read_at = atomic_load_explicit(&ring->read_at, memory_order_relaxed);
     unsigned end = atomic_load_explicit(&ring->write_at, memory_order_acquire);
-    unsigned dropped = atomic_load_explicit(&ring->dropped, memory_order_relaxed);
-    if (dropped != s->dropped) {
-        reset_clients(s);
-        s->dropped = dropped;
-    }
     while (read_at != end) {
         const struct raw_frame *f = &ring->frames[read_at % RAW_FRAMES];
         received(s, f, now);

@@ -7,9 +7,9 @@
   "sdk": "^1.0.0",
   "id": "raw_stream_unlocker",
   "name": "RAW stream unlocker",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "summary": "The drone's native H.264 or H.265 for Goggles Live or MPEG-TS players on TCP 9100.",
-  "description": "Exports the encoded drone feed from the wireless decoder. USB Annex B serves Goggles Live over RNDIS. MPEG-TS serves OBS and FFmpeg. Start and stop on the ground. Switching briefly restarts DJI media. Stopping in wide Real View mode also refreshes the goggles' interface.",
+  "description": "Exports the encoded drone feed from the wireless decoder. USB Annex B serves Goggles Live over RNDIS. MPEG-TS serves OBS and FFmpeg. Start and stop on the ground. Switching briefly restarts DJI media. Stopping can also refresh the goggles' interface.",
   "authors": [
     {
       "name": "OpenG3 contributors",
@@ -29,7 +29,7 @@
   "capabilities": [
     "copies Annex-B access units from DJI's wireless decoder input",
     "temporarily relaunches the DJI media service and restores it on stop",
-    "refreshes the goggles' interface when stopping with Real View wide enabled",
+    "can refresh the goggles' interface when stopping",
     "serves video over TCP port 9100 without authentication or encryption"
   ],
   "build": {
@@ -54,7 +54,6 @@
   },
   "assets": [
     "LICENSE",
-    "NOTICE",
     "THIRD-PARTY-NOTICES"
   ],
   "menu": [

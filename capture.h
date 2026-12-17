@@ -9,18 +9,26 @@
 #define RAW_FRAMES 8u
 #define RAW_MAX_AU (8u << 20)
 #define RAW_FD_ENV "TG_RAW_STREAM_FD"
-#define RAW_RING_MAGIC 0x31574152u
+#define RAW_RING_MAGIC 0x32574152u
+#define RAW_DROP_SLOTS 16u
+
+struct raw_drops {
+    _Atomic uintptr_t decoder;
+    _Atomic unsigned count;
+};
 
 struct raw_frame {
     uint64_t time_us;
     uintptr_t decoder;
-    unsigned len;
+    unsigned len, dropped;
     uint8_t data[RAW_MAX_AU];
 };
 
 struct raw_ring {
     uint32_t magic;
-    _Atomic unsigned read_at, write_at, dropped;
+    _Atomic unsigned read_at, write_at;
+    struct raw_drops drops[RAW_DROP_SLOTS];
+    _Atomic unsigned untracked_drops;
     struct raw_frame frames[RAW_FRAMES];
 };
 
