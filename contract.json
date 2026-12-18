@@ -8,7 +8,7 @@
     "firmware_build": "10.00.67.17",
     "real_view_config": "realview_wide.conf",
     "rndis_ip": "192.168.60.2",
-    "library": "raw_stream_unlocker.so",
+    "library": "raw_stream.so",
     "port": 9100
   }
 }

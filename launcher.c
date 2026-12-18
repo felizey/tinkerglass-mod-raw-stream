@@ -5,7 +5,7 @@
 #define _GNU_SOURCE
 #include "stream.h"
 #include "tg_status.h"
-#include "tg_raw_stream_unlocker_contract.h"
+#include "tg_raw_stream_contract.h"
 
 #include <dirent.h>
 #include <signal.h>
@@ -55,7 +55,7 @@ static int refresh_wide_display(const char *config_path, const char *run_root) {
     if (!run_root || run_root[0] != '/' ||
         snprintf(request, sizeof request, "%s/" TG_FILE_RELOAD_REQ, run_root) >= (int)sizeof request)
         return -1;
-    return tg_status_store(request, "raw_stream_unlocker: refresh Real View\n") < 0 ? -1 : 1;
+    return tg_status_store(request, "raw_stream: refresh Real View\n") < 0 ? -1 : 1;
 }
 
 static void show(const char *tone, const char *value, const char *detail, bool live) {

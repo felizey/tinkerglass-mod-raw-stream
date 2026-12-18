@@ -14,10 +14,10 @@
 #include <unistd.h>
 
 #include "tg.h"
-#include "tg_raw_stream_unlocker_contract.h"
+#include "tg_raw_stream_contract.h"
 #include "capture.h"
 
-TG_MOD("raw_stream_unlocker");
+TG_MOD("raw_stream");
 
 #define EXPORT __attribute__((visibility("default")))
 typedef long (*dump_fn)(void *, const void *, unsigned);
