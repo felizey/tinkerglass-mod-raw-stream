@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #include "stream.h"
 #include "mpegts.h"
-#include "tg_raw_stream_unlocker_contract.h"
+#include "tg_raw_stream_contract.h"
 
 #include <arpa/inet.h>
 #include <errno.h>

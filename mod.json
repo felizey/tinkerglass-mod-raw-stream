@@ -5,8 +5,8 @@
     "zv902": "1.0.1600"
   },
   "sdk": "^1.0.0",
-  "id": "raw_stream_unlocker",
-  "name": "RAW stream unlocker",
+  "id": "raw_stream",
+  "name": "RAW Stream",
   "version": "0.1.4",
   "summary": "The drone's native H.264 or H.265 for Goggles Live or MPEG-TS players on TCP 9100.",
   "description": "Exports the encoded drone feed from the wireless decoder. USB Annex B serves Goggles Live over RNDIS. MPEG-TS serves OBS and FFmpeg. Start and stop on the ground. Switching briefly restarts DJI media. Stopping can also refresh the goggles' interface.",
@@ -63,7 +63,7 @@
       "subtitle": "Restart DJI media on the ground",
       "run": "raw_stream",
       "kind": "toggle",
-      "state": "raw_stream_unlocker/stream.pid"
+      "state": "raw_stream/stream.pid"
     }
   ],
   "config": {
