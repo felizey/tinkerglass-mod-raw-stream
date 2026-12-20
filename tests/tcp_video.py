@@ -37,10 +37,30 @@ def prepare(codec):
     assert len(starts) == FRAME_COUNT
     starts[0] = 0
 
+    # The DJI stream can announce a higher AVC level after its initial IDR.
+    # Exercise the transition in a P picture; its reference must survive.
+    level_update = b""
+    if codec == "h264":
+        nals = list(re.finditer(b"\\x00\\x00(?:\\x00)?\\x01", data[:starts[1]]))
+        for first, end in zip(nals, nals[1:]):
+            if data[first.end()] & 31 == 7:
+                sps = bytearray(data[first.start():end.start()])
+                level = first.end() - first.start() + 3
+                sps[level] = 40 if sps[level] < 40 else 42
+                level_update = bytes(sps)
+                break
+        assert level_update
+
     filler = b"\x00\x00\x00\x01" + (b"\x0c" if codec == "h264" else b"\x4c\x01")
     with open(f"{codec}.au", "wb") as output:
-        for first, end in zip(starts, starts[1:] + [len(data)]):
-            unit = data[first:end] + filler
+        for i, (first, end) in enumerate(zip(starts, starts[1:] + [len(data)])):
+            unit = data[first:end]
+            if i == 1 and level_update:
+                aud = re.match(b"\\x00\\x00(?:\\x00)?\\x01", unit)
+                next_nal = re.search(b"\\x00\\x00(?:\\x00)?\\x01", unit[aud.end():])
+                offset = aud.end() + next_nal.start()
+                unit = unit[:offset] + level_update + unit[offset:]
+            unit += filler
             packet = unit + b"\xff" * (150000 - len(unit) - 1) + b"\x80"
             assert len(packet) == 150000
             output.write(struct.pack("=I", len(packet)))

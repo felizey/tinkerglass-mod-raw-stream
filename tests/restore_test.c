@@ -31,6 +31,11 @@ int __system_property_set(const char *name, const char *value) {
 
 int main(void) {
     assert(media_pid() == 0);
+    assert(request_media_mode(0, NULL, NULL));
+    assert(request_media_mode(1, NULL, NULL));
+    assert(setenv("TG_TEST_BAD_MODE", "1", 1) == 0);
+    assert(!request_media_mode(0, NULL, NULL));
+    assert(unsetenv("TG_TEST_BAD_MODE") == 0);
     const struct sigaction sa = {.sa_handler = stop};
     assert(sigaction(SIGALRM, &sa, NULL) == 0);
     const struct itimerval timer = {.it_interval.tv_usec = 10000, .it_value.tv_usec = 10000};
@@ -40,6 +45,16 @@ int main(void) {
     const uint64_t elapsed = raw_time_us() - started;
     const struct itimerval off = {0};
     assert(setitimer(ITIMER_REAL, &off, NULL) == 0);
+    assert(quiesce_media(restored));
+    char retry[] = "binder-retry-XXXXXX";
+    int retry_fd = mkstemp(retry);
+    assert(retry_fd >= 0);
+    close(retry_fd);
+    assert(unlink(retry) == 0);
+    assert(setenv("TG_TEST_RETRY_FILE", retry, 1) == 0);
+    assert(resume_media(restored, NULL, NULL));
+    assert(unsetenv("TG_TEST_RETRY_FILE") == 0);
+    assert(unlink(retry) == 0);
     stop_media(stock_child);
 
     assert(requests == 2 && restored == stock_child);

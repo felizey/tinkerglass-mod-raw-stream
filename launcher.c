@@ -8,9 +8,11 @@
 #include "tg_raw_stream_contract.h"
 
 #include <dirent.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <sys/wait.h>
@@ -20,6 +22,11 @@
 #define START_MS 5000
 #define RESTORE_MS START_MS
 #define TERM_MS 450
+#define MODE_MS 3500
+#define RESUME_MS 10000
+#define RESUME_GRACE_MS 2000
+#define RELEASE_MS 2000
+#define RELEASE_STABLE_MS 300
 
 struct stock {
     char context[256];
@@ -195,7 +202,7 @@ static enum stream_format load_settings(char ip[16], bool *fix_hevc) {
     const char *path = getenv("TG_CONFIG_FILE");
     enum stream_format format = STREAM_ANNEXB;
     strcpy(ip, "127.0.0.1");
-    *fix_hevc = false;
+    *fix_hevc = true;
     if (path && tg_status_read(path, text, sizeof text) == 0) {
         for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
             if (!strncmp(line, "listen_ip=", 10)) {
@@ -204,6 +211,8 @@ static enum stream_format load_settings(char ip[16], bool *fix_hevc) {
                 else if (*value) ip[0] = 0;
             } else if (!strcmp(line, "hevc_poc=1")) {
                 *fix_hevc = true;
+            } else if (!strcmp(line, "hevc_poc=0")) {
+                *fix_hevc = false;
             } else if (!strncmp(line, "output=", 7)) {
                 format = !strcmp(line + 7, "MPEG-TS") ? STREAM_MPEGTS : STREAM_ANNEXB;
             }
@@ -255,6 +264,120 @@ static pid_t start_media(struct stock *stock, const char *library, int fd) {
 static void sleep_ms(unsigned ms) {
     struct timespec delay = {.tv_nsec = (long)ms * 1000000};
     while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+}
+
+/* DJI's own binder client acknowledges the work mode. The child is only
+ * a control client; ending it never means ending the media server. */
+static bool request_media_mode(unsigned mode, struct stream *stream, struct raw_ring *ring) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) return false;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(sockets[0]);
+        for (int i = 0; i <= 2; i++) if (dup2(sockets[1], i) < 0) _exit(126);
+        close(sockets[1]);
+        execl(TG_RAW_STREAM_TEST_BINDER, TG_RAW_STREAM_TEST_BINDER, (char *)NULL);
+        _exit(127);
+    }
+    close(sockets[1]);
+    if (pid < 0) { close(sockets[0]); return false; }
+    char cmd[] = "m\n0\n", expected[] = "wormode 0";
+    cmd[2] = expected[8] = (char)('0' + mode);
+    bool acknowledged = false, changed = false;
+    if (send(sockets[0], cmd, sizeof cmd - 1, MSG_NOSIGNAL) == sizeof cmd - 1) {
+        uint64_t exit_at = raw_time_us() + 1000000u;
+        uint64_t deadline = raw_time_us() + MODE_MS * 1000u;
+        char log[4096];
+        size_t used = 0;
+        bool exit_sent = false;
+        while (raw_time_us() < deadline && !(acknowledged && changed)) {
+            if (stream) stream_step(stream, ring);
+            if (!exit_sent && raw_time_us() >= exit_at) {
+                (void)send(sockets[0], "x\n", 2, MSG_NOSIGNAL);
+                exit_sent = true;
+            }
+            struct pollfd p = {.fd = sockets[0], .events = POLLIN};
+            if (poll(&p, 1, stream ? 1 : 50) <= 0) continue;
+            ssize_t n = recv(sockets[0], log + used, sizeof log - used - 1, MSG_DONTWAIT);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (n <= 0) break;
+            used += (size_t)n;
+            log[used] = 0;
+            acknowledged |= strstr(log, "cmd excute succeed") != NULL;
+            changed |= strstr(log, expected) != NULL;
+            if (used >= sizeof log / 2) {
+                memmove(log, log + used - 128, 128);
+                used = 128;
+            }
+        }
+    }
+    (void)send(sockets[0], "x\n", 2, MSG_NOSIGNAL);
+    close(sockets[0]);
+    for (unsigned i = 0; i < 10; i++) {
+        if (waitpid(pid, NULL, WNOHANG) == pid) return acknowledged && changed;
+        sleep_ms(25);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return acknowledged && changed;
+}
+
+static bool decoder_closed(pid_t pid) {
+    char exe[PATH_MAX], path[64];
+    if (!proc_exe(pid, exe, sizeof exe) || strcmp(exe, TG_RAW_STREAM_MEDIA)) return false;
+    snprintf(path, sizeof path, "/proc/%d/fd", pid);
+    DIR *dir = opendir(path);
+    if (!dir) return false;
+    bool closed = true;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.') continue;
+        char target[PATH_MAX];
+        ssize_t n = readlinkat(dirfd(dir), entry->d_name, target, sizeof target - 1);
+        if (n < 0 && errno == ENOENT) continue;
+        if (n < 0) { closed = false; break; }
+        target[n] = 0;
+        if (!strcmp(target, "/dev/hantrodec")) { closed = false; break; }
+    }
+    closedir(dir);
+    return closed;
+}
+
+/* The decoder driver panics when an active instance is torn down and a
+ * replacement reserves it. DJI's IDLE mode releases the device first. */
+static bool quiesce_media(pid_t pid) {
+    if (!request_media_mode(0, NULL, NULL)) return false;
+    uint64_t deadline = raw_time_us() + RELEASE_MS * 1000u, stable = 0;
+    while (raw_time_us() < deadline) {
+        uint64_t now = raw_time_us();
+        if (!decoder_closed(pid)) stable = 0;
+        else if (!stable) stable = now;
+        else if (now - stable >= RELEASE_STABLE_MS * 1000u) return true;
+        sleep_ms(50);
+    }
+    return false;
+}
+
+/* A mapped preload is visible before DJI registers its Binder service.
+ * Give the new process time to start LIVEVIEW by itself. Actual captured
+ * video is also proof that LIVEVIEW is working, so preserve its first IDR. */
+static bool resume_media(pid_t pid, struct stream *stream, struct raw_ring *ring) {
+    uint64_t now = raw_time_us();
+    const uint64_t deadline = now + RESUME_MS * 1000u;
+    uint64_t attempt = now + RESUME_GRACE_MS * 1000u;
+    while (now < deadline) {
+        char exe[PATH_MAX];
+        if (!proc_exe(pid, exe, sizeof exe) || strcmp(exe, TG_RAW_STREAM_MEDIA)) return false;
+        if (stream && stopping) return false;
+        if (stream && stream_step(stream, ring) != UNKNOWN) return true;
+        if (now >= attempt) {
+            if (request_media_mode(1, stream, ring)) return true;
+            attempt = raw_time_us() + 500000u;
+        }
+        sleep_ms(stream ? 1 : 50);
+        now = raw_time_us();
+    }
+    return stream && stream_step(stream, ring) != UNKNOWN;
 }
 
 /* Clear our child before asking Android init to bring back the stock service. */
@@ -313,6 +436,7 @@ int main(void) {
     bool restore = false;
     bool restore_pending = false;
     bool media_restarted = false;
+    bool stock_idle = false;
     const char *error = NULL;
     char ip[16], self[160], endpoint[40];
     bool fix_hevc;
@@ -344,7 +468,19 @@ int main(void) {
              (tg_status_self(self, sizeof self) < 0 || tg_status_store(pid_path, self) < 0))
         error = "Cannot publish mod state";
     if (error || stopping) goto cleanup;
+    char log_path[PATH_MAX];
+    int log_len = snprintf(log_path, sizeof log_path, "%s/stream.log", run);
+    if (log_len > 0 && log_len < (int)sizeof log_path)
+        stream_set_log(stream, log_path);
 
+    show("blue", "Starting", "Releasing DJI video decoder", true);
+    if (!quiesce_media(stock_pid)) {
+        (void)resume_media(stock_pid, NULL, NULL);
+        error = "DJI video decoder is busy. Broadcast was not started.";
+        goto cleanup;
+    }
+    stock_idle = true;
+    if (stopping) goto cleanup;
     show("blue", "Starting", "Restarting DJI media", true);
     restore = true;
     if (__system_property_set(TG_RAW_STREAM_MEDIA_PROP, "0") < 0) {
@@ -372,6 +508,7 @@ int main(void) {
     bool loaded = false;
     for (unsigned t = 0; !stopping && t < START_MS; t += 50) {
         if (waitpid(child, NULL, WNOHANG) != 0) break;
+        stream_step(stream, ring);
         if (media_has_library(child, library)) {
             loaded = true;
             break;
@@ -381,6 +518,10 @@ int main(void) {
     if (stopping) goto cleanup;
     if (!loaded) {
         error = "DJI media did not load the tap";
+        goto cleanup;
+    }
+    if (!resume_media(child, stream, ring)) {
+        error = "Cannot resume DJI live video";
         goto cleanup;
     }
 
@@ -402,9 +543,27 @@ int main(void) {
     }
 
 cleanup:
+    if (stock_idle && !media_restarted) (void)resume_media(stock_pid, NULL, NULL);
+    /* A toggle must never tear down a still-open decoder. On refusal,
+     * leave the existing media running and allow another deliberate stop.
+     * An external supervisor may still forcibly terminate this launcher. */
+    while (child > 0 && waitpid(child, NULL, WNOHANG) == 0 && !quiesce_media(child)) {
+        (void)request_media_mode(1, stream, ring);
+        show("amber", "Stop refused", "DJI decoder is busy. Retry on the ground.", true);
+        stopping = 0;
+        while (!stopping && waitpid(child, NULL, WNOHANG) == 0) {
+            stream_step(stream, ring);
+            sleep_ms(10);
+        }
+    }
     stream_close(stream);
     stop_media(child);
-    restore_pending = restore && !restore_stock();
+    if (restore) {
+        int restored = restore_stock();
+        restore_pending = !restored;
+        if (!restore_pending && !resume_media(restored, NULL, NULL))
+            error = "DJI media returned but live video was not confirmed";
+    }
     if (restore_pending) error = "Stock media did not return in time. Retry Broadcast on the ground.";
     if (ring_fd >= 0) {
         munmap(ring, sizeof(*ring));

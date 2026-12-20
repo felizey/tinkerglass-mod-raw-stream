@@ -23,30 +23,30 @@ static void check_annexb(void) {
     };
     uint8_t prefix[PS_CAP * PS_COUNT];
     struct video video = {0};
-    struct picture result = video_scan(&video, incomplete, sizeof incomplete);
+    struct picture result = video_scan(&video, incomplete, sizeof incomplete, false);
     assert(!result.vcl && !result.changed && !video_ready(&video));
 
-    result = video_scan(&video, avc, sizeof avc);
+    result = video_scan(&video, avc, sizeof avc, false);
     assert(result.changed && result.vcl && result.key && video.codec == AVC);
     assert(video_ready(&video));
-    assert(video_prefix(&video, prefix) == sizeof prefix_expected);
+    assert(video_prefix(&video, 0, prefix) == sizeof prefix_expected);
     assert(memcmp(prefix, prefix_expected, sizeof prefix_expected) == 0);
-    result = video_scan(&video, avc, sizeof avc);
+    result = video_scan(&video, avc, sizeof avc, false);
     assert(!result.changed && result.key);
-    result = video_scan(&video, truncated_sei, sizeof truncated_sei);
+    result = video_scan(&video, truncated_sei, sizeof truncated_sei, false);
     assert(!result.vcl && !result.recovery && !result.changed);
 
     uint8_t oversized[PS_CAP + 1];
     memset(oversized, 0xff, sizeof oversized);
     memcpy(oversized, avc, 5);
-    result = video_scan(&video, oversized, sizeof oversized);
+    result = video_scan(&video, oversized, sizeof oversized, false);
     assert(!result.changed && video_ready(&video));
-    assert(video_prefix(&video, prefix) == sizeof prefix_expected);
+    assert(video_prefix(&video, 0, prefix) == sizeof prefix_expected);
     assert(memcmp(prefix, prefix_expected, sizeof prefix_expected) == 0);
 
-    result = video_scan(&video, hevc, sizeof hevc);
+    result = video_scan(&video, hevc, sizeof hevc, false);
     assert(result.changed && video.codec == HEVC && !video_ready(&video));
-    assert(video_prefix(&video, prefix) == sizeof hevc);
+    assert(video_prefix(&video, 0, prefix) == sizeof hevc);
     assert(memcmp(prefix, hevc, sizeof hevc) == 0);
 }
 
@@ -65,6 +65,28 @@ static void check_hevc_rewrite(void) {
     assert(video_hevc_fix(&video, b_slice, sizeof b_slice, output, sizeof output, scratch) == 0);
     assert(video_hevc_fix(&video, enhancement, sizeof enhancement, output, sizeof output, scratch) == 0);
     assert(video.poc == 1);
+}
+
+static void check_duplicate_hevc_slice_group(void) {
+    uint8_t input[] = {
+        0,0,1, 0x02,1,0x80,0xaa,
+        0,0,1, 0x02,1,0x01,0xbb,
+        0,0,1, 0x46,1,0x30,
+        0,0,1, 0x02,1,0x01,0xbb,
+        0,0,1, 0x46,1,0x30,
+    };
+    const uint8_t expected[] = {
+        0,0,0,1, 0x02,1,0x80,0xaa,
+        0,0,0,1, 0x02,1,0x01,0xbb,
+        0,0,0,1, 0x46,1,0x30,
+    };
+    struct video v = {.codec = HEVC};
+    uint8_t out[128];
+    assert(video_hevc_fix(&v, input, sizeof input, out, sizeof out, NULL) == sizeof expected);
+    assert(!memcmp(out, expected, sizeof expected));
+    /* A genuinely different partial picture must not be discarded. */
+    input[26] ^= 1;
+    assert(video_hevc_fix(&v, input, sizeof input, out, sizeof out, NULL) == 0);
 }
 
 static unsigned packet_pid(const uint8_t *packet) {
@@ -142,6 +164,7 @@ static void check_picture(size_t len, size_t prefix_len, bool key) {
 int main(void) {
     check_annexb();
     check_hevc_rewrite();
+    check_duplicate_hevc_slice_group();
     check_tables();
     /* One byte short of, exactly at, and one byte over the first two packet boundaries. */
     const size_t sizes[] = {0, 156, 157, 158, 340, 341, 342};

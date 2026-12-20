@@ -196,11 +196,52 @@ static void hevc_sps(struct video *v, struct bits b) {
     v->separate_planes = planes;
 }
 
+/* Observed on the ZV902 01.00.1600 native decoder input. DJI changes
+ * only timing in these two 1080p headers shortly after its initial IDR.
+ * Use the identical final sequence timing from the start to preserve
+ * reference state in conventional HEVC decoders. Match the whole NAL. */
+static bool normalize_hevc_timing(const uint8_t **n, size_t *len) {
+    static const uint8_t vps_old[] =
+        "\x40\x01\x0c\x01\xff\xff\x21\x60\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x00\x03"
+        "\x00\x96\xac\x0c\x00\x00\x03\x00\x04\x00\x00\x03\x00\xc9\x40";
+    static const uint8_t vps_new[] =
+        "\x40\x01\x0c\x01\xff\xff\x21\x60\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x00\x03"
+        "\x00\x96\xac\x0c\x00\x00\x03\x00\x04\x00\x00\x03\x00\xf1\x40";
+    static const uint8_t sps_old[] =
+        "\x42\x01\x01\x21\x60\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x96\xa0"
+        "\x03\xc0\x80\x10\xe7\xf9\x6b\xbb\x72\x6b\xb1\x35\x01\x01\x01\x00\x80";
+    static const uint8_t sps_new[] =
+        "\x42\x01\x01\x21\x60\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x00\x03\x00\x96\xa0"
+        "\x03\xc0\x80\x10\xe7\xf9\x6b\xbb\x72\x6b\xb1\x35\x01\x01\x01\x04\x00\x00\x03\x00\x04\x00\x00\x03\x00\xf0\x20";
+    if (*len == sizeof vps_old - 1 && !memcmp(*n, vps_old, *len)) {
+        *n = vps_new;
+        *len = sizeof vps_new - 1;
+        return true;
+    }
+    if (*len == sizeof sps_old - 1 && !memcmp(*n, sps_old, *len)) {
+        *n = sps_new;
+        *len = sizeof sps_new - 1;
+        return true;
+    }
+    return false;
+}
+
 static void store_set(struct video *v, unsigned index, const uint8_t *n,
-                      size_t len, struct picture *result) {
+                      size_t len, struct picture *result, bool repair_hevc) {
     struct param_set *ps = &v->sets[index];
+    if (repair_hevc && v->codec == HEVC && index < 2)
+        normalize_hevc_timing(&n, &len);
     if (len + 4 > sizeof(ps->data)) return;
+    result->present_sets |= 1u << index;
     if (ps->len == len + 4 && !memcmp(ps->data + 4, n, len)) return;
+    /* Changing AVC level alone preserves the picture syntax. */
+    bool level_only = v->codec == AVC && index == 1 && len >= 4 &&
+        ps->len == len + 4 && !memcmp(ps->data + 4, n, 3) &&
+        !memcmp(ps->data + 8, n + 4, len - 4);
+    /* DJI changes the chroma QP offsets in its PPS in-band. The decoder
+     * needs that update with the next picture, without a TCP reconnect. */
+    bool pps_update = repair_hevc && v->codec == HEVC && index == 2 && ps->len;
+    result->incompatible |= !level_only && !pps_update;
     memcpy(ps->data, "\x00\x00\x00\x01", 4);
     memcpy(ps->data + 4, n, len);
     ps->len = (unsigned)len + 4;
@@ -223,6 +264,7 @@ static void store_set(struct video *v, unsigned index, const uint8_t *n,
         v->output_flag = read_bits(&b, 1);
         v->extra_bits = read_bits(&b, 3);
         v->pps_valid = !b.invalid;
+        if (!v->pps_valid) result->incompatible = true;
     }
 }
 
@@ -250,7 +292,7 @@ static bool avc_recovery_point(const uint8_t *n, size_t len) {
     return false;
 }
 
-struct picture video_scan(struct video *v, const uint8_t *data, size_t len) {
+struct picture video_scan(struct video *v, const uint8_t *data, size_t len, bool repair_hevc) {
     struct picture result = {0};
     struct nal_iterator it = {data, len, 0};
     const uint8_t *n;
@@ -265,16 +307,18 @@ struct picture video_scan(struct video *v, const uint8_t *data, size_t len) {
             memset(v, 0, sizeof(*v));
             v->codec = detected;
             result.changed = true;
+            result.incompatible = true;
+            result.present_sets = 0;
         }
         if (v->codec == AVC) {
-            if (avc == 7 || avc == 8) store_set(v, avc - 6, n, extent, &result);
+            if (avc == 7 || avc == 8) store_set(v, avc - 6, n, extent, &result, false);
             if (!result.vcl && avc == 6 && avc_recovery_point(n, extent)) result.recovery = true;
             if (!result.vcl && avc >= 1 && avc <= 5) {
                 result.vcl = true;
                 result.key = avc == 5;
             }
         } else if (v->codec == HEVC && base_hevc) {
-            if (hevc >= 32 && hevc <= 34) store_set(v, hevc - 32, n, extent, &result);
+            if (hevc >= 32 && hevc <= 34) store_set(v, hevc - 32, n, extent, &result, repair_hevc);
             if (!result.vcl && hevc <= 31) {
                 result.vcl = true;
                 result.key = hevc >= 16 && hevc <= 21;
@@ -289,30 +333,80 @@ bool video_ready(const struct video *v) {
            (v->codec == AVC || v->sets[0].len);
 }
 
-size_t video_prefix(const struct video *v, uint8_t out[PS_CAP * PS_COUNT]) {
+size_t video_prefix(const struct video *v, unsigned present, uint8_t out[PS_CAP * PS_COUNT]) {
     size_t used = 0;
     for (unsigned i = 0; i < PS_COUNT; i++) {
+        if (present & (1u << i)) continue;
         memcpy(out + used, v->sets[i].data, v->sets[i].len);
         used += v->sets[i].len;
     }
     return used;
 }
 
+/* A native callback can contain a complete picture, its AUD, then a
+ * second copy of the last slices of that same picture. Standard readers
+ * see the second group as a new picture with its first slice missing.
+ * Discard a trailing group only when every VCL NAL matches a slice
+ * already present in the preceding complete picture byte for byte. */
+static size_t hevc_unique_length(const uint8_t *data, size_t len) {
+    enum { MAX_SLICES = 64 };
+    const uint8_t *slices[MAX_SLICES];
+    size_t sizes[MAX_SLICES];
+    unsigned count = 0;
+    bool complete = false, duplicate = false;
+    size_t cut = 0;
+    struct nal_iterator it = {data, len, 0};
+    const uint8_t *n;
+    size_t extent;
+    unsigned last_type = 64;
+    while (next_nal(&it, &n, &extent)) {
+        unsigned type = n[0] >> 1;
+        last_type = type;
+        if (!cut) {
+            if (type <= 31 && extent > 2) {
+                if (n[2] & 0x80) {
+                    if (complete) return len;
+                    complete = true;
+                }
+                if (count == MAX_SLICES) return len;
+                slices[count] = n;
+                sizes[count++] = extent;
+            } else if (type == 35 && complete) {
+                cut = (size_t)(n - data) + extent;
+            }
+        } else if (type <= 31) {
+            if (extent <= 2 || n[2] & 0x80) return len;
+            unsigned i = 0;
+            while (i < count && (sizes[i] != extent || memcmp(slices[i], n, extent))) i++;
+            if (i == count) return len;
+            duplicate = true;
+        } else if (type != 35 && type != 39 && type != 40) {
+            return len;
+        }
+    }
+    return duplicate && last_type == 35 ? cut : len;
+}
+
 /* The OpenG3 correction is opt-in: DJI's low-delay HEVC references the
  * previous picture even when the incoming picture-order count skips. */
 size_t video_hevc_fix(struct video *v, const uint8_t *data, size_t len,
                       uint8_t *out, size_t cap, uint8_t *scratch) {
-    if (v->codec != HEVC || !v->poc_bits || !v->pps_valid) return 0;
+    if (v->codec != HEVC) return 0;
+    bool fix_poc = v->poc_bits && v->pps_valid;
+    size_t unique = hevc_unique_length(data, len);
+    bool changed = unique != len;
+    len = unique;
     struct nal_iterator it = {data, len, 0};
     const uint8_t *n;
     size_t extent, used = 0;
     unsigned poc = v->poc;
-    bool changed = false;
     while (next_nal(&it, &n, &extent)) {
         unsigned type = n[0] >> 1;
+        if (type == 32 || type == 33)
+            changed |= normalize_hevc_timing(&n, &extent);
         size_t raw_len = 0;
         bool rewrite = false;
-        if (extent > 3 && type <= 21 && !(n[0] & 1) && n[1] == 1) {
+        if (fix_poc && extent > 3 && type <= 21 && !(n[0] & 1) && n[1] == 1) {
             raw_len = unescape(scratch, n + 2, extent - 2);
             struct bits b = {scratch, raw_len, 0, false};
             bool first = read_bits(&b, 1);

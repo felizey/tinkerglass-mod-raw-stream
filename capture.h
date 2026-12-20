@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define RAW_FRAMES 8u
+#define RAW_FRAMES 16u
 #define RAW_MAX_AU (8u << 20)
 #define RAW_FD_ENV "TG_RAW_STREAM_FD"
 #define RAW_RING_MAGIC 0x32574152u

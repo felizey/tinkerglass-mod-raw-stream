@@ -4,6 +4,7 @@
     "media": "/system/bin/dji_media_server",
     "runcon": "/system/bin/runcon",
     "env": "/system/bin/env",
+    "test_binder": "/system/bin/test_binder",
     "media_prop": "dji.media_server",
     "firmware_build": "10.00.67.17",
     "real_view_config": "realview_wide.conf",

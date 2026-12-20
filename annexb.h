@@ -24,12 +24,13 @@ struct video {
 };
 
 struct picture {
-    bool vcl, key, recovery, changed;
+    bool vcl, key, recovery, changed, incompatible;
+    unsigned present_sets;
 };
 
-struct picture video_scan(struct video *v, const uint8_t *data, size_t len);
+struct picture video_scan(struct video *v, const uint8_t *data, size_t len, bool repair_hevc);
 bool video_ready(const struct video *v);
-size_t video_prefix(const struct video *v, uint8_t out[PS_CAP * PS_COUNT]);
+size_t video_prefix(const struct video *v, unsigned present, uint8_t out[PS_CAP * PS_COUNT]);
 size_t video_hevc_fix(struct video *v, const uint8_t *data, size_t len,
                       uint8_t *out, size_t cap, uint8_t *scratch);
 #endif

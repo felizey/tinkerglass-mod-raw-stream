@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -25,6 +27,9 @@ struct source {
     uintptr_t decoder;
     uint64_t seen;
     unsigned dropped;
+    bool params_pending;
+    bool have_picture;
+    unsigned native_blocks;
     struct video video;
 };
 
@@ -45,7 +50,24 @@ struct stream {
     struct source sources[SOURCES];
     struct client clients[CLIENTS];
     uint8_t *out, *fixed, *scratch;
+    FILE *log;
 };
+
+void stream_set_log(struct stream *s, const char *path) {
+    if (s->log) fclose(s->log);
+    s->log = fopen(path, "we");
+}
+
+static void stream_log(struct stream *s, const char *format, ...) {
+    if (!s->log) return;
+    fprintf(s->log, "%llu ", (unsigned long long)raw_time_us());
+    va_list args;
+    va_start(args, format);
+    vfprintf(s->log, format, args);
+    va_end(args);
+    fputc('\n', s->log);
+    fflush(s->log);
+}
 
 static void close_client(struct client *c) {
     if (c->fd >= 0) close(c->fd);
@@ -60,6 +82,7 @@ void stream_close(struct stream *s) {
     free(s->out);
     free(s->fixed);
     free(s->scratch);
+    if (s->log) fclose(s->log);
     free(s);
 }
 
@@ -154,8 +177,28 @@ static void sockets_step(struct stream *s, uint64_t now) {
         struct client *c = &s->clients[i];
         if (c->fd < 0) continue;
         struct pollfd p = {.fd = c->fd, .events = POLLIN | POLLRDHUP};
-        if ((poll(&p, 1, 0) > 0 && p.revents) || !flush_client(c, now))
+        if (poll(&p, 1, 0) > 0) {
+            if (p.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) {
+                stream_log(s, "client %d disconnected (poll=%x)", c->fd, (unsigned)p.revents);
+                close_client(c);
+                continue;
+            }
+            if (p.revents & POLLIN) {
+                /* The video socket is output-only. Some readers send a
+                 * probe; consume it without disturbing the video stream. */
+                uint8_t ignored[512];
+                ssize_t n = recv(c->fd, ignored, sizeof ignored, MSG_DONTWAIT);
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    stream_log(s, "client %d closed input", c->fd);
+                    close_client(c);
+                    continue;
+                }
+            }
+        }
+        if (!flush_client(c, now)) {
+            stream_log(s, "client %d could not drain %zu bytes", c->fd, c->end - c->first);
             close_client(c);
+        }
     }
     for (unsigned requests = 0; requests < CLIENTS; requests++) {
         int fd = accept4(s->listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -170,12 +213,16 @@ static void sockets_step(struct stream *s, uint64_t now) {
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
         s->clients[i] = (struct client){.fd = fd, .connected = now};
+        stream_log(s, "client %d connected", fd);
     }
 }
 
-static void reset_clients(struct stream *s) {
-    for (unsigned i = 0; i < CLIENTS; i++)
-        if (s->clients[i].origin) close_client(&s->clients[i]);
+static void reset_clients(struct stream *s, const char *reason) {
+    for (unsigned i = 0; i < CLIENTS; i++) {
+        if (!s->clients[i].origin) continue;
+        stream_log(s, "client %d reset: %s", s->clients[i].fd, reason);
+        close_client(&s->clients[i]);
+    }
 }
 
 static unsigned source_slot(struct stream *s, uintptr_t decoder) {
@@ -185,7 +232,7 @@ static unsigned source_slot(struct stream *s, uintptr_t decoder) {
         if (s->sources[i].seen < s->sources[oldest].seen) oldest = i;
     }
     if (s->active == (int)oldest) {
-        reset_clients(s);
+        reset_clients(s, "decoder slot replaced");
         s->active = -1;
     }
     s->sources[oldest] = (struct source){.decoder = decoder};
@@ -217,32 +264,61 @@ static void received(struct stream *s, const struct raw_frame *f, uint64_t now) 
     src->seen = f->time_us;
     /* A queued picture carries the loss count from its own capture, so a
      * reconnect happens at the gap even when earlier pictures are still queued. */
-    if (s->active == (int)slot && src->dropped != f->dropped) reset_clients(s);
+    if (s->active == (int)slot && src->dropped != f->dropped) {
+        stream_log(s, "source lost %u access units", f->dropped - src->dropped);
+        reset_clients(s, "capture loss");
+    }
     src->dropped = f->dropped;
     enum codec prior = src->video.codec;
-    struct picture pic = video_scan(&src->video, f->data, f->len);
-    if (s->active == (int)slot && (src->video.codec != prior || pic.changed)) {
-        reset_clients(s);
+    struct picture pic = video_scan(&src->video, f->data, f->len, s->fix_hevc);
+    bool native_hevc = src->video.codec == HEVC && s->format == STREAM_ANNEXB && !s->fix_hevc;
+    src->params_pending |= pic.changed;
+    if (src->video.codec != prior) src->have_picture = false;
+    if (s->active == (int)slot && (src->video.codec != prior || (!native_hevc && pic.incompatible))) {
+        reset_clients(s, "incompatible parameters or codec");
         src->video.poc = 0;
     }
-    if (!pic.vcl || !video_ready(&src->video)) return;
+    if (!native_hevc && (!pic.vcl || !video_ready(&src->video))) return;
     if (s->active != (int)slot) {
         if (s->active >= 0 && src->video.area <= s->sources[s->active].video.area) return;
-        reset_clients(s);
+        reset_clients(s, "decoder changed");
         s->active = (int)slot;
+        stream_log(s, "active decoder %u, codec %d", slot, src->video.codec);
     }
     s->last_picture = f->time_us;
+    src->have_picture |= pic.vcl;
+    if (native_hevc) {
+        /* The diagnostic path exposes every captured block exactly as DJI
+         * passed it to wl_codec_vdec_recv_dump, including non-VCL blocks. */
+        if (src->native_blocks++ < 24)
+            stream_log(s, "native HEVC block %u length=%u time=%llu vcl=%d key=%d",
+                       src->native_blocks, f->len, (unsigned long long)f->time_us, pic.vcl, pic.key);
+        for (unsigned i = 0; i < CLIENTS; i++) {
+            struct client *c = &s->clients[i];
+            if (c->fd < 0) continue;
+            if (!c->origin) c->origin = f->time_us;
+            if (!queue_client(c, f->data, f->len, now)) {
+                stream_log(s, "client %d native queue failed", c->fd);
+                close_client(c);
+            }
+        }
+        return;
+    }
     const uint8_t *data = f->data;
     size_t length = f->len;
-    if (s->fix_hevc && src->video.codec == HEVC) {
-        size_t fixed = video_hevc_fix(&src->video, data, length, s->fixed, MAX_AU_OUT, s->scratch);
+    if (src->video.codec == HEVC && s->fix_hevc) {
+        size_t fixed = video_hevc_fix(&src->video, data, length, s->fixed, MAX_AU_OUT,
+                                      s->scratch);
         if (fixed) {
+            if (fixed + 4096 < length)
+                stream_log(s, "HEVC duplicate slice group removed (%zu -> %zu bytes)", length, fixed);
             data = s->fixed;
             length = fixed;
         }
     }
     uint8_t prefix[PS_CAP * PS_COUNT];
-    size_t prefix_len = video_prefix(&src->video, prefix);
+    bool repaired_hevc = src->video.codec == HEVC && s->fix_hevc;
+    size_t prefix_len = video_prefix(&src->video, repaired_hevc ? pic.present_sets : 0, prefix);
     for (unsigned i = 0; i < CLIENTS; i++) {
         struct client *c = &s->clients[i];
         if (c->fd < 0) continue;
@@ -257,16 +333,27 @@ static void received(struct stream *s, const struct raw_frame *f, uint64_t now) 
         if (pts <= c->last_pts) pts = c->last_pts + 1;
         c->last_pts = pts;
         size_t used = output_picture(s, c, src->video.codec, pts, joining, pic.key,
-                                     prefix, joining || pic.key ? prefix_len : 0, data, length);
-        if (!queue_client(c, s->out, used, now)) close_client(c);
+                                     prefix, joining || pic.key || src->params_pending ? prefix_len : 0,
+                                     data, length);
+        bool sent = queue_client(c, s->out, used, now);
+        /* A no-buffer Annex B reader can consume its first IDR while it
+         * probes. An identical complete picture provides the reference
+         * again without fabricating it or dropping dependent frames. */
+        if (sent && repaired_hevc && joining && pic.key && s->format == STREAM_ANNEXB && used <= MAX_TS / 2)
+            sent = queue_client(c, s->out, used, now);
+        if (!sent) {
+            stream_log(s, "client %d send queue failed (%zu bytes pending)", c->fd, c->end - c->first);
+            close_client(c);
+        }
     }
+    src->params_pending = false;
 }
 
 enum codec stream_step(struct stream *s, struct raw_ring *ring) {
     uint64_t now = raw_time_us();
     sockets_step(s, now);
     if (s->active >= 0 && now - s->last_picture > SOURCE_IDLE_US) {
-        reset_clients(s);
+        reset_clients(s, "source idle");
         s->active = -1;
     }
     unsigned read_at = atomic_load_explicit(&ring->read_at, memory_order_relaxed);
@@ -276,5 +363,5 @@ enum codec stream_step(struct stream *s, struct raw_ring *ring) {
         received(s, f, now);
         atomic_store_explicit(&ring->read_at, ++read_at, memory_order_release);
     }
-    return s->active < 0 ? UNKNOWN : s->sources[s->active].video.codec;
+    return s->active < 0 || !s->sources[s->active].have_picture ? UNKNOWN : s->sources[s->active].video.codec;
 }
