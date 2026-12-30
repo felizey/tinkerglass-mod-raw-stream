@@ -13,7 +13,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <sys/system_properties.h>
 #include "tg.h"
+#include "tg_request.h"
+#include "autostart.h"
 #include "tg_raw_stream_contract.h"
 #include "capture.h"
 
@@ -27,8 +32,75 @@ static struct raw_ring *ring;
 static atomic_bool initialized;
 static atomic_flag producer = ATOMIC_FLAG_INIT;
 
+static bool wants_auto(const tg_host *host) {
+    char value[32];
+    return host->cfg_get(NULL, "auto_broadcast", value, sizeof value) > 0 &&
+           !strcmp(value, "1") &&
+           host->cfg_get(NULL, "output", value, sizeof value) > 0 &&
+           !strcmp(value, "USB Annex B");
+}
+
+static bool usb_ready(void) {
+    char mode[PROP_VALUE_MAX];
+    if (__system_property_get("sys.usb.config", mode) <= 0 ||
+        strcmp(mode, TG_USB_CONFIG_MODE)) return false;
+    struct sockaddr_in addr = {.sin_family = AF_INET};
+    if (inet_pton(AF_INET, TG_RAW_STREAM_RNDIS_IP, &addr.sin_addr) != 1) return false;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    bool ok = bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0;
+    close(fd);
+    return ok;
+}
+
+/* The loader invokes init before DJI main. Do not block it or restart
+ * media on the UI thread. Use the same supervised launch as the menu. */
+static void *boot_worker(void *arg) {
+    const tg_host *host = arg;
+    int ui = getpid();
+    uint64_t start = raw_time_us();
+    usleep(500000);
+    if (!raw_session(ui)) return NULL;
+    char run[256];
+    if (host->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) < 0 ||
+        !raw_first_action(run, "startup.boot") || !wants_auto(host)) return NULL;
+    const tg_display_api *display = host->service_get(TG_SERVICE_DISPLAY, 1);
+    if (!display) return NULL;
+    unsigned ready = 0;
+    while (raw_time_us() - start < 12000000 && raw_session(ui)) {
+        if (display->frames() && usb_ready()) ++ready;
+        else ready = 0;
+        if (ready >= 5 && raw_time_us() - start >= 2500000) {
+            if (!wants_auto(host)) return NULL;
+            char req[96], path[TG_REQUEST_PATH];
+            int len = snprintf(req, sizeof req, "raw_stream --boot %d\n", ui);
+            if (len <= 0 || len >= (int)sizeof req) return NULL;
+            if (tg_request_put(TG_PATH_RUN "/" TG_FILE_LAUNCH, "raw_stream",
+                               req, (size_t)len, path, sizeof path) == 0)
+                TG_LOG(host, TG_INFO, "Auto Broadcast requested for this boot");
+            else TG_LOG(host, TG_WARN, "Auto Broadcast request failed");
+            return NULL;
+        }
+        usleep(200000);
+    }
+    TG_LOG(host, TG_WARN, "Auto Broadcast skipped: startup window closed");
+    return NULL;
+}
+
+#ifdef __ANDROID__
+#include "flight.h"
+#endif
 EXPORT int tg_mod_init(const tg_host *host) {
-    TG_LOG(host, TG_INFO, "Ready. Start the broadcast on the mod page.");
+#ifdef __ANDROID__
+    pthread_t flight;
+    if (!pthread_create(&flight, NULL, flight_worker, (void *)host)) pthread_detach(flight);
+    else TG_LOG(host,TG_WARN,"Motor status unavailable");
+#endif
+    if (!raw_early_boot()) return 0;
+    pthread_t tid;
+    int err = pthread_create(&tid, NULL, boot_worker, (void *)host);
+    if (!err) pthread_detach(tid);
+    else TG_LOG(host, TG_WARN, "Auto Broadcast unavailable: worker failed (%d)", err);
     return 0;
 }
 

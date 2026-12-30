@@ -33,7 +33,9 @@
     "copies Annex-B access units from DJI's wireless decoder input",
     "temporarily relaunches the DJI media service and restores it on stop",
     "can refresh the goggles' interface when stopping",
-    "serves video over TCP port 9100 without authentication or encryption"
+    "serves video over TCP port 9100 without authentication or encryption",
+    "optionally starts USB Broadcast once at power-on, interrupting DJI video briefly",
+    "sends DJI connection and motor status to the attached USB host via UDP 9101 while USB Broadcast runs"
   ],
   "build": {
     "preload": {
@@ -70,6 +72,16 @@
     }
   ],
   "config": {
+    "auto_broadcast": {
+      "type": "bool",
+      "label": "Auto Broadcast",
+      "default": false,
+      "live": true,
+      "help": "Start USB Annex B once at power-on. Wait on the ground until DJI video returns. Manual stop lasts until the next boot.",
+      "when": {
+        "output": "USB Annex B"
+      }
+    },
     "output": {
       "type": "enum",
       "label": "Output",

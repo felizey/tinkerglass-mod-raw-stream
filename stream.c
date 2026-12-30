@@ -18,6 +18,8 @@
 #define CLIENTS 4
 #define SOURCES 4
 #define SOURCE_IDLE_US 1500000
+/* Give the current decoder priority over concurrent secondary feeds. */
+#define HANDOFF_GAP_US 100000
 #define WAIT_FOR_KEY_US 1000000
 #define MAX_PENDING_US 400000
 #define MAX_AU_OUT (RAW_MAX_AU + (64u << 10))
@@ -257,6 +259,18 @@ static size_t output_picture(struct stream *s, struct client *c, enum codec code
     return used + ts_picture(&c->mux, pts, key, prefix, prefix_len, data, length, s->out + used);
 }
 
+/* Only hand off on an independently decodable, self-describing access unit.
+ * A cached SPS/PPS might belong to the previous use of this decoder pointer.
+ * Consumers of raw Annex B can reconfigure in band, but switching codec still
+ * requires a reconnect. Leave MPEG-TS and incomplete refreshes alone. */
+static bool restart_picture(const struct stream *s, const struct source *src,
+                            struct picture pic, enum codec old_codec) {
+    if (s->format != STREAM_ANNEXB || src->video.codec != old_codec ||
+        !pic.key || !src->video.area || !video_ready(&src->video)) return false;
+    unsigned required = old_codec == HEVC ? 7u : 6u;
+    return (pic.present_sets & required) == required;
+}
+
 static void received(struct stream *s, const struct raw_frame *f, uint64_t now) {
     if (!f->len || f->len > RAW_MAX_AU || !f->decoder) return;
     unsigned slot = source_slot(s, f->decoder);
@@ -275,13 +289,33 @@ static void received(struct stream *s, const struct raw_frame *f, uint64_t now) 
     src->params_pending |= pic.changed;
     if (src->video.codec != prior) src->have_picture = false;
     if (s->active == (int)slot && (src->video.codec != prior || (!native_hevc && pic.incompatible))) {
-        reset_clients(s, "incompatible parameters or codec");
+        stream_log(s, "format slot=%u codec=%d->%d key=%d sets=%x area=%llu",
+                   slot, prior, src->video.codec, pic.key, pic.present_sets,
+                   (unsigned long long)src->video.area);
+        if (restart_picture(s, src, pic, prior))
+            stream_log(s, "keep Annex B: in-band refresh");
+        else
+            reset_clients(s, "incompatible parameters or codec");
         src->video.poc = 0;
     }
     if (!native_hevc && (!pic.vcl || !video_ready(&src->video))) return;
     if (s->active != (int)slot) {
-        if (s->active >= 0 && src->video.area <= s->sources[s->active].video.area) return;
-        reset_clients(s, "decoder changed");
+        if (s->active >= 0) {
+            const struct video *old = &s->sources[s->active].video;
+            uint64_t gap = f->time_us > s->last_picture ? f->time_us - s->last_picture : 0;
+            bool restart = restart_picture(s, src, pic, old->codec);
+            if (src->video.area <= old->area && !(restart && gap >= HANDOFF_GAP_US)) {
+                if (pic.key)
+                    stream_log(s, "candidate ignored slot=%u codec=%d area=%llu gap_us=%llu sets=%x",
+                               slot, src->video.codec, (unsigned long long)src->video.area,
+                               (unsigned long long)gap, pic.present_sets);
+                return;
+            }
+            stream_log(s, "handoff %d->%u codec=%d->%d gap_us=%llu key=%d sets=%x keep=%d",
+                       s->active, slot, old->codec, src->video.codec,
+                       (unsigned long long)gap, pic.key, pic.present_sets, restart);
+            if (!restart) reset_clients(s, "decoder changed");
+        }
         s->active = (int)slot;
         stream_log(s, "active decoder %u, codec %d", slot, src->video.codec);
     }

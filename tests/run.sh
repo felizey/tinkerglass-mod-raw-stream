@@ -36,7 +36,7 @@ compile -I"$root/tests/include" "$root/tests/restore_test.c" "$root/stream.c" "$
 sed "s|/system/bin/dji_media_server|$work/mock_media|" "$contract" > tg_raw_stream_contract.h
 compile -fPIC -shared "$root/tests/mock_codec.c" -o libwl_codec.so
 compile "$root/tests/tap_test.c" -L. -lwl_codec -Wl,-rpath,'$ORIGIN' -o mock_media
-compile -fPIC -shared "$root/tap.c" -ldl -o tap.so
+compile -I"$root/tests/include" -fPIC -shared "$root/tap.c" -pthread -ldl -o tap.so
 ./mock_media
 
 compile "$root/tests/drop_test.c" "$root/annexb.c" "$root/mpegts.c" -o drop_test

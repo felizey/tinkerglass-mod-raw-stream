@@ -4,6 +4,8 @@ RAW stream is a Tinkerglass mod for DJI Goggles 3 (ZV902) running firmware **01.
 
 **Known issue in v0.1.5:** H.265 playback in Goggles Live can develop severe block artifacts and latency. Use H.264 for live viewing. H.264 was stable on a stationary scene during the RAM test.
 
+**Known shutdown issue on Goggles 3:** With Broadcast active, using **System → Stop until reboot** and then powering on an O4 Pro can leave only the OSD visible. Rebooting the goggles restored video on the bench. Stop Broadcast manually on the ground before ending the session. See [media recovery](STOP.md).
+
 ## Install and watch
 
 1. Download [`tinkerglass-mod.zip` from Releases](https://github.com/felizey/raw-stream-unlocker/releases/latest). In the Tinkerglass 0.5.0 web app, turn on **Developer mode → Show and install untrusted mods**. Select **Add Mod from ZIP file**, choose the archive, and review the installation plan.
@@ -11,7 +13,11 @@ RAW stream is a Tinkerglass mod for DJI Goggles 3 (ZV902) running firmware **01.
 3. For **Goggles Live**, select **Output → USB Annex B**. The mod listens on **192.168.60.2:9100** over USB RNDIS. In Goggles Live, select the native stream source. The goggles need to be showing the drone camera feed. If the mod reports **Enable USB RNDIS for Annex B**, switch the goggles to a USB profile that includes RNDIS and turn on **Broadcast** again.
 4. For **OBS**, select **Output → MPEG-TS** and restart Broadcast. MPEG-TS listens on **127.0.0.1:9100 on the goggles** by default. For USB ADB access, run `adb forward tcp:9100 tcp:9100`. In OBS, add a **Media Source**, clear **Local File**, enter `tcp://127.0.0.1:9100`, and set the input format to `mpegts`. For a direct network connection, set **Listen IPv4** to the goggles' address on the intended interface and use that address in the player. Anyone who can reach the selected address and port can read the TCP stream.
 
-The server supports up to four clients. Clients connect over receive-only TCP. The server discards incoming probe bytes. If the source or codec changes, the server closes the existing connection so the player can reconnect. USB Annex B sends decoder parameters and frames as soon as they are available. MPEG-TS waits up to one second for a recovery point. With gradual decoder refresh (GDR), the time to a clean picture depends on the next refresh and on the player's decoder. **DJI HEVC picture order fix** enables OpenG3's POC renumbering for supported base-layer pictures in DJI low-delay HEVC. Unsupported input, including B-slices, passes through unchanged.
+The server supports up to four clients. Clients connect over receive-only TCP. The server discards incoming probe bytes. USB Annex B can keep a connection open across decoder changes when the new source sends a keyframe with the same codec and all required parameter sets. A source with equal or lower resolution can take over after a gap of at least 100 ms. Codec changes still require a reconnect. USB Annex B sends decoder parameters and frames as soon as they are available. MPEG-TS waits up to one second for a recovery point. With gradual decoder refresh (GDR), the time to a clean picture depends on the next refresh and on the player's decoder. **DJI HEVC picture order fix** enables OpenG3's POC renumbering for supported base-layer pictures in DJI low-delay HEVC. Unsupported input, including B-slices, passes through unchanged.
+
+## USB options and status
+
+[Auto Broadcast](AUTO-BROADCAST.md) can start USB Annex B once at power-on. It is off by default. While USB Annex B Broadcast is active, supported goggles automatically send [connection and motor status](ARM.md) to the USB host at `192.168.60.1:9101` over UDP, even when Broadcast was started manually. Use a trusted USB host. The video and status channels are unencrypted and unauthenticated.
 
 ## Build
 
@@ -21,7 +27,7 @@ In a local checkout of Tinkerglass 0.5.0 with Node.js 24 or newer and Android ND
 ./tg dev pack --dir=/path/to/raw-stream-unlocker
 ```
 
-The build writes `out/tinkerglass-mod.zip`. Install it through the Tinkerglass mod manager. Tinkerglass normally loads the module into `dji_glasses`. Capture starts only after the mod launches a separate media process from its menu. The launcher supervises the tapped process and requests stock media when Broadcast stops or takeover fails. If stock media is missing on the next launch, Broadcast requests it from Android init before attempting capture. The mod leaves DJI's system files and encoder settings alone.
+The build writes `out/tinkerglass-mod.zip`. Install it through the Tinkerglass mod manager. Tinkerglass normally loads the module into `dji_glasses`. Capture starts only after the mod launches a separate media process from the menu or during Auto Broadcast. The launcher supervises the tapped process and requests stock media when Broadcast stops or takeover fails. If stock media is missing on the next manual launch, Broadcast requests it from Android init before attempting capture. The mod leaves DJI's system files and encoder settings alone.
 
 ## Verification
 
@@ -39,6 +45,8 @@ Annex B and MPEG-TS and exercise late joins, a slow viewer and the HEVC
 picture-order option. The parser tests check Annex B parameter-set handling,
 HEVC rewrite fallback, MPEG-TS packet boundaries, continuity counters and
 33-bit timestamp wraparound.
+
+The additional host utilities cover [startup](AUTO-BROADCAST.md) and [session shutdown](STOP.md). To replay compatible or incompatible decoder changes on one socket, build `tests/handoff_test.c` with `annexb.c`, `mpegts.c` and the `gen` include directory. Pass two files of length-prefixed Annex B access units (native 32-bit lengths, each unit under 50,000 bytes), a gap in microseconds and optionally a decoder ID. Exit 2 means the connection closed and exit 3 means no new picture was forwarded.
 
 See [hardware verification and recovery limits](docs/safety.md).
 

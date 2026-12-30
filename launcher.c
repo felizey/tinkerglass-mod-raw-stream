@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "stream.h"
 #include "tg_status.h"
+#include "autostart.h"
 #include "tg_raw_stream_contract.h"
 
 #include <dirent.h>
@@ -25,6 +26,8 @@
 #define MODE_MS 3500
 #define RESUME_MS 10000
 #define RESUME_GRACE_MS 2000
+#define SESSION_FLUSH_MS 250
+#define SESSION_RETRY_MS 150
 #define RELEASE_MS 2000
 #define RELEASE_STABLE_MS 300
 
@@ -38,6 +41,17 @@ static volatile sig_atomic_t stopping;
 static volatile sig_atomic_t stopped_by_toggle;
 static volatile sig_atomic_t session_stopping;
 static char status_path[PATH_MAX];
+
+/* Preserve the last completed handoff stage even if tgd kills the launcher.
+ * A single small record per stop, no video, telemetry or device identifiers. */
+static void recovery_stage(const char *run, uint64_t start, const char *stage) {
+    char path[PATH_MAX], record[160];
+    if (snprintf(path, sizeof path, "%s/restore.log", run) >= (int)sizeof path) return;
+    snprintf(record, sizeof record, "pid=%d session_stop=%d elapsed_ms=%llu stage=%s\n",
+             (int)getpid(), (int)session_stopping,
+             (unsigned long long)((raw_time_us() - start) / 1000), stage);
+    (void)tg_status_store(path, record);
+}
 
 static void stop(int sig) {
     if (sig == SIGUSR1) stopped_by_toggle = 1;
@@ -165,13 +179,14 @@ static bool permissive(void) {
     return enabled;
 }
 
-static int toggle_lock(const char *run) {
+static int toggle_lock(const char *run, bool automatic) {
     char path[PATH_MAX];
     if (snprintf(path, sizeof path, "%s/launch.lock", run) >= (int)sizeof path) return -1;
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
     if (fcntl(fd, F_SETLK, &lock) == 0) return fd;
+    if (automatic) { close(fd); return -2; }
     int result = -1;
     if ((errno == EAGAIN || errno == EACCES) && fcntl(fd, F_GETLK, &lock) == 0 &&
         lock.l_type == F_WRLCK && lock.l_pid > 1) {
@@ -285,7 +300,11 @@ static bool request_media_mode(unsigned mode, struct stream *stream, struct raw_
     cmd[2] = expected[8] = (char)('0' + mode);
     bool acknowledged = false, changed = false;
     if (send(sockets[0], cmd, sizeof cmd - 1, MSG_NOSIGNAL) == sizeof cmd - 1) {
-        uint64_t exit_at = raw_time_us() + 1000000u;
+        /* A buffered control client may only flush on exit. Only shorten
+         * that wait for stock LIVEVIEW during supervisor shutdown. Keep
+         * the full IDLE handshake, and require both replies in all cases. */
+        uint64_t exit_at = raw_time_us() +
+            (session_stopping && mode == 1 && !stream ? SESSION_FLUSH_MS * 1000u : 1000000u);
         uint64_t deadline = raw_time_us() + MODE_MS * 1000u;
         char log[4096];
         size_t used = 0;
@@ -364,15 +383,23 @@ static bool quiesce_media(pid_t pid) {
 static bool resume_media(pid_t pid, struct stream *stream, struct raw_ring *ring) {
     uint64_t now = raw_time_us();
     const uint64_t deadline = now + RESUME_MS * 1000u;
+    /* tgd grants only 3 s for the entire handoff. restore_stock has already
+     * verified a stable PID. Probe LIVEVIEW immediately if the session is
+     * ending, including a stop received during a manual toggle's grace. */
     uint64_t attempt = now + RESUME_GRACE_MS * 1000u;
+    bool expedited = false;
     while (now < deadline) {
         char exe[PATH_MAX];
         if (!proc_exe(pid, exe, sizeof exe) || strcmp(exe, TG_RAW_STREAM_MEDIA)) return false;
         if (stream && stopping) return false;
         if (stream && stream_step(stream, ring) != UNKNOWN) return true;
+        if (!stream && session_stopping && !expedited) {
+            expedited = true;
+            attempt = now;
+        }
         if (now >= attempt) {
             if (request_media_mode(1, stream, ring)) return true;
-            attempt = raw_time_us() + 500000u;
+            attempt = raw_time_us() + (expedited ? SESSION_RETRY_MS * 1000u : 500000u);
         }
         sleep_ms(stream ? 1 : 50);
         now = raw_time_us();
@@ -413,7 +440,23 @@ static int restore_stock(void) {
     return 0;
 }
 
-int main(void) {
+static bool boot_enabled(int ui) {
+    const char *path = getenv("TG_CONFIG_FILE");
+    char text[4096], *save = NULL;
+    if (!raw_session(ui) || !path || tg_status_read(path, text, sizeof text)) return false;
+    bool enabled = false;
+    for (char *line = strtok_r(text, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        if (!strncmp(line, "auto_broadcast=", 15)) enabled = !strcmp(line + 15, "1");
+        if (!strncmp(line, "output=", 7) && strcmp(line + 7, "USB Annex B")) return false;
+    }
+    return enabled;
+}
+
+int main(int argc, char **argv) {
+    bool automatic = argc == 3 && !strcmp(argv[1], "--boot");
+    if (argc != 1 && !automatic) return 1;
+    int ui = automatic ? atoi(argv[2]) : 0;
+    if (automatic && !boot_enabled(ui)) return 0;
     const struct sigaction sa = {.sa_handler = stop};
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
@@ -425,8 +468,13 @@ int main(void) {
     if (!run || *run != '/' ||
         snprintf(status_path, sizeof status_path, "%s/" TG_HOME_STATUS, run) >= (int)sizeof status_path ||
         snprintf(pid_path, sizeof pid_path, "%s/stream.pid", run) >= (int)sizeof pid_path) return 1;
-    int lock = toggle_lock(run);
+    int lock = toggle_lock(run, automatic);
     if (lock < 0) return lock == -2 ? 0 : 1;
+
+    if (raw_early_boot()) {
+        bool first = raw_first_action(run, "broadcast.boot");
+        if (automatic && !first) { close(lock); return 0; }
+    } else if (automatic) { close(lock); return 0; }
 
     struct stock stock;
     struct raw_ring *ring;
@@ -437,10 +485,12 @@ int main(void) {
     bool restore_pending = false;
     bool media_restarted = false;
     bool stock_idle = false;
+    uint64_t cleanup_started;
     const char *error = NULL;
     char ip[16], self[160], endpoint[40];
     bool fix_hevc;
     enum stream_format format = load_settings(ip, &fix_hevc);
+    if (automatic && (format != STREAM_ANNEXB || !boot_enabled(ui))) { close(lock); return 0; }
     snprintf(endpoint, sizeof endpoint, "%s:%d / %s", ip, TG_RAW_STREAM_PORT,
              format == STREAM_ANNEXB ? "USB Annex B" : "MPEG-TS");
 
@@ -449,7 +499,7 @@ int main(void) {
     else if (geteuid() || !permissive()) error = "Requires a permissive Tinkerglass session";
     else {
         stock_pid = media_pid();
-        if (!stock_pid) {
+        if (!stock_pid && !automatic) {
             show("blue", "Starting", "Restoring DJI media", true);
             stock_pid = restore_stock();
         }
@@ -473,6 +523,7 @@ int main(void) {
     if (log_len > 0 && log_len < (int)sizeof log_path)
         stream_set_log(stream, log_path);
 
+    if (automatic && !boot_enabled(ui)) goto cleanup;
     show("blue", "Starting", "Releasing DJI video decoder", true);
     if (!quiesce_media(stock_pid)) {
         (void)resume_media(stock_pid, NULL, NULL);
@@ -543,6 +594,8 @@ int main(void) {
     }
 
 cleanup:
+    cleanup_started = raw_time_us();
+    if (restore) recovery_stage(run, cleanup_started, "releasing");
     if (stock_idle && !media_restarted) (void)resume_media(stock_pid, NULL, NULL);
     /* A toggle must never tear down a still-open decoder. On refusal,
      * leave the existing media running and allow another deliberate stop.
@@ -559,10 +612,18 @@ cleanup:
     stream_close(stream);
     stop_media(child);
     if (restore) {
+        recovery_stage(run, cleanup_started, "awaiting_stock");
         int restored = restore_stock();
         restore_pending = !restored;
-        if (!restore_pending && !resume_media(restored, NULL, NULL))
-            error = "DJI media returned but live video was not confirmed";
+        if (!restore_pending) {
+            recovery_stage(run, cleanup_started, "awaiting_liveview");
+            if (resume_media(restored, NULL, NULL))
+                recovery_stage(run, cleanup_started, "liveview_ack");
+            else {
+                recovery_stage(run, cleanup_started, "liveview_unconfirmed");
+                error = "DJI media returned but live video was not confirmed";
+            }
+        } else recovery_stage(run, cleanup_started, "stock_missing");
     }
     if (restore_pending) error = "Stock media did not return in time. Retry Broadcast on the ground.";
     if (ring_fd >= 0) {
