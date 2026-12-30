@@ -10,6 +10,8 @@
     "real_view_config": "realview_wide.conf",
     "rndis_ip": "192.168.60.2",
     "library": "raw_stream.so",
-    "port": 9100
+    "port": 9100,
+    "arm_port": 9101,
+    "arm_host": "192.168.60.1"
   }
 }
